@@ -1,0 +1,12 @@
+[package]
+name = "slim-overlay-2"
+version = "2.0.0"
+edition = "2021"
+description = "Slim Overlay 2 — standalone portable Windows hardware overlay & system utility"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

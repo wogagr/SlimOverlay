@@ -1,0 +1,163 @@
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+
+use crate::config::MonitorSelection;
+use crate::win32::*;
+
+#[derive(Debug, Clone)]
+pub struct DisplayMonitor {
+    pub device_name: String,
+    pub rect: RECT,
+    pub is_primary: bool,
+    pub dpi: u32,
+}
+
+impl DisplayMonitor {
+    pub fn width(&self) -> i32 {
+        self.rect.right - self.rect.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.rect.bottom - self.rect.top
+    }
+
+    pub fn label(&self, index: usize) -> String {
+        if self.is_primary {
+            format!(
+                "Monitor {} ({}x{}) [Primary]",
+                index + 1,
+                self.width(),
+                self.height()
+            )
+        } else {
+            format!("Monitor {} ({}x{})", index + 1, self.width(), self.height())
+        }
+    }
+}
+
+unsafe extern "system" fn enum_proc(
+    hmon: HANDLE,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<DisplayMonitor>);
+    let mut info: MONITORINFOEXW = zeroed();
+    info.cbSize = size_of::<MONITORINFOEXW>() as DWORD;
+    if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..len]);
+        let is_primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+        let mut dpi_x: UINT = 96;
+        let mut dpi_y: UINT = 96;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 || dpi_x == 0 {
+            dpi_x = 96;
+        }
+
+        list.push(DisplayMonitor {
+            device_name,
+            rect: info.rcMonitor,
+            is_primary,
+            dpi: dpi_x,
+        });
+    }
+    1
+}
+
+pub fn enumerate_monitors() -> Vec<DisplayMonitor> {
+    let mut list: Vec<DisplayMonitor> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_proc),
+            &mut list as *mut Vec<DisplayMonitor> as LPARAM,
+        );
+    }
+
+    // Sort: primary first, then left-to-right, top-to-bottom
+    list.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.rect.left.cmp(&b.rect.left))
+            .then_with(|| a.rect.top.cmp(&b.rect.top))
+    });
+
+    if list.is_empty() {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1920);
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1080);
+        list.push(DisplayMonitor {
+            device_name: "\\\\.\\DISPLAY1".to_string(),
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            is_primary: true,
+            dpi: 96,
+        });
+    }
+
+    list
+}
+
+pub fn is_monitor_active(mon: &DisplayMonitor, sel: &MonitorSelection) -> bool {
+    match sel {
+        MonitorSelection::Primary => mon.is_primary,
+        MonitorSelection::All => true,
+        MonitorSelection::Custom(names) => names.iter().any(|n| n == &mon.device_name),
+    }
+}
+
+pub fn active_monitors(
+    all: &[DisplayMonitor],
+    sel: &MonitorSelection,
+) -> Vec<DisplayMonitor> {
+    let selected: Vec<DisplayMonitor> = all
+        .iter()
+        .filter(|m| is_monitor_active(m, sel))
+        .cloned()
+        .collect();
+
+    if selected.is_empty() && !matches!(sel, MonitorSelection::Custom(v) if v.is_empty()) {
+        // Fallback to primary if saved custom monitor was disconnected
+        if let Some(first) = all.first() {
+            return vec![first.clone()];
+        }
+    }
+    selected
+}
+
+pub fn toggle_monitor(all: &[DisplayMonitor], sel: &MonitorSelection, device_name: &str) -> MonitorSelection {
+    let mut current: Vec<String> = all
+        .iter()
+        .filter(|m| is_monitor_active(m, sel))
+        .map(|m| m.device_name.clone())
+        .collect();
+
+    if let Some(pos) = current.iter().position(|n| n == device_name) {
+        if current.len() > 1 {
+            current.remove(pos);
+        }
+    } else {
+        current.push(device_name.to_string());
+    }
+
+    if current.len() == all.len() && all.len() > 1 {
+        MonitorSelection::All
+    } else if current.len() == 1
+        && all
+            .iter()
+            .any(|m| m.is_primary && m.device_name == current[0])
+    {
+        MonitorSelection::Primary
+    } else {
+        MonitorSelection::Custom(current)
+    }
+}

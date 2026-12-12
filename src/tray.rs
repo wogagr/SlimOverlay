@@ -1,0 +1,359 @@
+use std::mem::{size_of, zeroed};
+use std::ptr::null;
+
+use crate::config::{AppConfig, MonitorSelection};
+use crate::metrics::TelemetrySnapshot;
+use crate::monitors::{is_monitor_active, DisplayMonitor};
+use crate::win32::*;
+
+pub const WM_TRAY_ICON: UINT = WM_APP + 1;
+const TRAY_ICON_ID: UINT = 1001;
+
+// Menu command IDs
+pub const CMD_TOGGLE_VISIBLE: usize = 2001;
+pub const CMD_TOGGLE_COMPACT: usize = 2002;
+pub const CMD_TOGGLE_MEM_BARS: usize = 2003;
+pub const CMD_TOGGLE_NET: usize = 2004;
+pub const CMD_TOGGLE_DISK: usize = 2005;
+pub const CMD_TOGGLE_AUTOSTART: usize = 2006;
+pub const CMD_TOGGLE_HIDE_ON_HOVER: usize = 2007;
+pub const CMD_TOGGLE_TASKBAR_ICONS: usize = 2008;
+pub const CMD_OFFSET_DEFAULT: usize = 2010;
+pub const CMD_OFFSET_WIDE: usize = 2011;
+pub const CMD_OFFSET_EDGE: usize = 2012;
+pub const CMD_OPACITY_HIGH: usize = 2020;
+pub const CMD_OPACITY_MED: usize = 2021;
+pub const CMD_OPACITY_LOW: usize = 2022;
+pub const CMD_RATE_500: usize = 2030;
+pub const CMD_RATE_1000: usize = 2031;
+pub const CMD_RATE_2000: usize = 2032;
+pub const CMD_MON_PRIMARY: usize = 2040;
+pub const CMD_MON_ALL: usize = 2041;
+pub const CMD_MON_TOGGLE_BASE: usize = 2050;
+pub const CMD_MON_TOGGLE_MAX: usize = 2065;
+pub const CMD_RESTART_ADMIN: usize = 2090;
+pub const CMD_EXIT: usize = 2099;
+
+pub struct TrayIcon {
+    hwnd: HWND,
+    icon: HICON,
+    added: bool,
+    last_tip: String,
+}
+
+impl TrayIcon {
+    pub fn new(hwnd: HWND) -> Self {
+        let icon = unsafe {
+            let hinst = GetModuleHandleW(null());
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, cx, cy, 0);
+            if !loaded.is_null() {
+                loaded
+            } else {
+                create_programmatic_icon()
+            }
+        };
+
+        let mut tray = Self {
+            hwnd,
+            icon,
+            added: false,
+            last_tip: "Slim Overlay 2".to_string(),
+        };
+        tray.ensure_added();
+        tray
+    }
+
+    pub fn re_add(&mut self) {
+        self.added = false;
+        self.ensure_added();
+    }
+
+    fn ensure_added(&mut self) -> bool {
+        if self.added {
+            return true;
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_ICON;
+        nid.hIcon = self.icon;
+        write_tip(&mut nid.szTip, &self.last_tip);
+
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
+        self.added = ok;
+        ok
+    }
+
+    pub fn update_tooltip(&mut self, snap: &TelemetrySnapshot) {
+        let cpu_t = snap
+            .cpu_temp_c
+            .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
+        let gpu_u = snap
+            .gpu_usage_pct
+            .map_or_else(|| "--".to_string(), |p| format!("{:.0}%", p));
+        let gpu_t = snap
+            .gpu_temp_c
+            .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
+        self.last_tip = format!(
+            "Slim Overlay 2\nCPU {:.0}% ({}, {}) | RAM {:.1}/{:.0}G\nGPU {} ({}, {})",
+            snap.cpu_usage_pct,
+            cpu_t,
+            snap.cpu_temp_source,
+            snap.ram_used_gb,
+            snap.ram_total_gb,
+            gpu_u,
+            gpu_t,
+            snap.gpu_source,
+        );
+
+        if !self.added {
+            self.ensure_added();
+            return;
+        }
+
+        let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_TIP;
+        write_tip(&mut nid.szTip, &self.last_tip);
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
+        if !ok {
+            // Explorer likely restarted or dropped the tray icon — re-register immediately
+            self.added = false;
+            self.ensure_added();
+        }
+    }
+}
+
+pub fn show_tray_context_menu(
+    hwnd: HWND,
+    cfg: &AppConfig,
+    monitors: &[DisplayMonitor],
+    needs_admin_for_cpu_temp: bool,
+    autostart_enabled: bool,
+) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+
+        let add_item = |m: HMENU, id: usize, text: &str, checked: bool| {
+            let w = to_wide(text);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(m, flags, id, w.as_ptr());
+        };
+
+        if needs_admin_for_cpu_temp {
+            add_item(
+                menu,
+                CMD_RESTART_ADMIN,
+                "Restart as Admin (Enable CPU Temp)",
+                false,
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+
+        add_item(menu, CMD_TOGGLE_VISIBLE, "Show Overlay", cfg.visible);
+        add_item(menu, CMD_TOGGLE_COMPACT, "Compact Mode", cfg.compact);
+        add_item(
+            menu,
+            CMD_TOGGLE_MEM_BARS,
+            "Show RAM/VRAM Bars",
+            cfg.show_mem_bars,
+        );
+        add_item(menu, CMD_TOGGLE_NET, "Show Network", cfg.show_net);
+        add_item(menu, CMD_TOGGLE_DISK, "Show Disk", cfg.show_disk);
+        add_item(
+            menu,
+            CMD_TOGGLE_HIDE_ON_HOVER,
+            "Hide on Mouse Hover",
+            cfg.hide_on_hover,
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+        // Monitors submenu
+        let mon_menu = CreatePopupMenu();
+        add_item(
+            mon_menu,
+            CMD_MON_PRIMARY,
+            "Primary Only",
+            cfg.monitors == MonitorSelection::Primary,
+        );
+        add_item(
+            mon_menu,
+            CMD_MON_ALL,
+            "All Monitors",
+            cfg.monitors == MonitorSelection::All,
+        );
+        AppendMenuW(mon_menu, MF_SEPARATOR, 0, null());
+        for (i, m) in monitors.iter().take(16).enumerate() {
+            add_item(
+                mon_menu,
+                CMD_MON_TOGGLE_BASE + i,
+                &m.label(i),
+                is_monitor_active(m, &cfg.monitors),
+            );
+        }
+        let mon_label = to_wide("Monitors");
+        AppendMenuW(menu, MF_POPUP, mon_menu as usize, mon_label.as_ptr());
+
+        // Position submenu
+        let pos_menu = CreatePopupMenu();
+        add_item(
+            pos_menu,
+            CMD_OFFSET_DEFAULT,
+            "Clear Window Buttons (152px)",
+            cfg.right_offset_px == 152,
+        );
+        add_item(
+            pos_menu,
+            CMD_OFFSET_WIDE,
+            "Extra Margin (184px)",
+            cfg.right_offset_px == 184,
+        );
+        add_item(
+            pos_menu,
+            CMD_OFFSET_EDGE,
+            "Near Right Edge (12px)",
+            cfg.right_offset_px == 12,
+        );
+        let pos_label = to_wide("Position");
+        AppendMenuW(menu, MF_POPUP, pos_menu as usize, pos_label.as_ptr());
+
+        // Opacity submenu
+        let op_menu = CreatePopupMenu();
+        add_item(op_menu, CMD_OPACITY_HIGH, "95% (Solid)", cfg.opacity >= 235);
+        add_item(
+            op_menu,
+            CMD_OPACITY_MED,
+            "84% (Default)",
+            cfg.opacity >= 190 && cfg.opacity < 235,
+        );
+        add_item(op_menu, CMD_OPACITY_LOW, "65% (Subtle)", cfg.opacity < 190);
+        let op_label = to_wide("Opacity");
+        AppendMenuW(menu, MF_POPUP, op_menu as usize, op_label.as_ptr());
+
+        // Refresh Rate submenu
+        let rate_menu = CreatePopupMenu();
+        add_item(rate_menu, CMD_RATE_500, "0.5s (Fast)", cfg.refresh_ms == 500);
+        add_item(
+            rate_menu,
+            CMD_RATE_1000,
+            "1.0s (Default)",
+            cfg.refresh_ms == 1000,
+        );
+        add_item(
+            rate_menu,
+            CMD_RATE_2000,
+            "2.0s (Low Power)",
+            cfg.refresh_ms == 2000,
+        );
+        let rate_label = to_wide("Refresh Rate");
+        AppendMenuW(menu, MF_POPUP, rate_menu as usize, rate_label.as_ptr());
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add_item(
+            menu,
+            CMD_TOGGLE_TASKBAR_ICONS,
+            "Always Show All Taskbar Icons",
+            cfg.always_show_all_taskbar_icons,
+        );
+        add_item(
+            menu,
+            CMD_TOGGLE_AUTOSTART,
+            "Start with Windows",
+            autostart_enabled,
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add_item(menu, CMD_EXIT, "Exit", false);
+
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_ICON_ID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !self.icon.is_null() {
+                DestroyIcon(self.icon);
+            }
+        }
+    }
+}
+
+fn write_tip(dst: &mut [u16; 128], text: &str) {
+    dst.fill(0);
+    for (i, ch) in text.encode_utf16().take(127).enumerate() {
+        dst[i] = ch;
+    }
+}
+
+/// Generates a crisp 16x16 dark-pill + cyan-bar icon in memory so the app stays a single standalone .exe.
+unsafe fn create_programmatic_icon() -> HICON {
+    const W: usize = 16;
+    const H: usize = 16;
+    let mut pixels = [0u32; W * H];
+
+    for y in 0..H {
+        for x in 0..W {
+            // Rounded square background
+            let corner = (x == 0 || x == W - 1) && (y == 0 || y == H - 1);
+            if corner {
+                pixels[y * W + x] = 0x0000_0000;
+                continue;
+            }
+            let border = x == 0 || x == W - 1 || y == 0 || y == H - 1;
+            let mut c: u32 = if border { 0xFF38_465C } else { 0xFF10_141C };
+
+            // Three mini telemetry bars inside the icon
+            if (3..=5).contains(&x) && (7..=12).contains(&y) {
+                c = 0xFF38_BDF8; // sky cyan
+            } else if (7..=9).contains(&x) && (4..=12).contains(&y) {
+                c = 0xFF4A_DE80; // green
+            } else if (11..=13).contains(&x) && (6..=12).contains(&y) {
+                c = 0xFFFB_BF24; // amber
+            }
+            pixels[y * W + x] = c;
+        }
+    }
+
+    let hbm_color = CreateBitmap(W as INT, H as INT, 1, 32, pixels.as_ptr() as *const _);
+    let mask_bits = [0u8; (W * H) / 8];
+    let hbm_mask = CreateBitmap(W as INT, H as INT, 1, 1, mask_bits.as_ptr() as *const _);
+
+    let info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(hbm_color);
+    DeleteObject(hbm_mask);
+    icon
+}
