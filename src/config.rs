@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::rgb::RgbPreset;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorSelection {
     Primary,
@@ -15,12 +17,26 @@ pub struct AppConfig {
     pub show_mem_bars: bool,
     pub show_net: bool,
     pub show_disk: bool,
+    pub show_graph: bool,
+    pub graph_always_on_top: bool,
+    pub graph_separate: bool,
+    pub graph_cpu: bool,
+    pub graph_ram: bool,
+    pub graph_gpu: bool,
+    pub graph_vram: bool,
+    pub graph_net_in: bool,
+    pub graph_net_out: bool,
+    pub graph_disk_read: bool,
+    pub graph_disk_write: bool,
+    pub show_info_card: bool,
     pub hide_on_hover: bool,
     pub always_show_all_taskbar_icons: bool,
     pub opacity: u8,         // 0..=255 background alpha
     pub right_offset_px: i32, // logical pixels from right screen edge (default 152px clears Min/Max/Close)
     pub refresh_ms: u32,     // polling interval in milliseconds
     pub monitors: MonitorSelection,
+    pub rgb_preset: Option<RgbPreset>,
+    pub rgb_brightness: u8, // 20, 50, or 100
 }
 
 impl Default for AppConfig {
@@ -31,12 +47,26 @@ impl Default for AppConfig {
             show_mem_bars: true,
             show_net: true,
             show_disk: true,
+            show_graph: false,
+            graph_always_on_top: false,
+            graph_separate: false,
+            graph_cpu: true,
+            graph_ram: true,
+            graph_gpu: true,
+            graph_vram: true,
+            graph_net_in: false,
+            graph_net_out: false,
+            graph_disk_read: false,
+            graph_disk_write: false,
+            show_info_card: false,
             hide_on_hover: true,
             always_show_all_taskbar_icons: false,
             opacity: 215,
             right_offset_px: 152,
             refresh_ms: 1000,
             monitors: MonitorSelection::Primary,
+            rgb_preset: None,
+            rgb_brightness: 100,
         }
     }
 }
@@ -90,6 +120,66 @@ impl AppConfig {
                             cfg.show_disk = b;
                         }
                     }
+                    "show_graph" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.show_graph = b;
+                        }
+                    }
+                    "graph_always_on_top" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_always_on_top = b;
+                        }
+                    }
+                    "graph_separate" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_separate = b;
+                        }
+                    }
+                    "graph_cpu" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_cpu = b;
+                        }
+                    }
+                    "graph_ram" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_ram = b;
+                        }
+                    }
+                    "graph_gpu" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_gpu = b;
+                        }
+                    }
+                    "graph_vram" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_vram = b;
+                        }
+                    }
+                    "graph_net_in" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_net_in = b;
+                        }
+                    }
+                    "graph_net_out" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_net_out = b;
+                        }
+                    }
+                    "graph_disk_read" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_disk_read = b;
+                        }
+                    }
+                    "graph_disk_write" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.graph_disk_write = b;
+                        }
+                    }
+                    "show_info_card" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.show_info_card = b;
+                        }
+                    }
                     "hide_on_hover" => {
                         if let Ok(b) = v.parse::<bool>() {
                             cfg.hide_on_hover = b;
@@ -133,6 +223,14 @@ impl AppConfig {
                             };
                         }
                     }
+                    "rgb_preset" => {
+                        cfg.rgb_preset = RgbPreset::from_str(v);
+                    }
+                    "rgb_brightness" => {
+                        if let Ok(b) = v.parse::<u8>() {
+                            cfg.rgb_brightness = b.clamp(1, 100);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -149,9 +247,10 @@ impl AppConfig {
             MonitorSelection::All => "all".to_string(),
             MonitorSelection::Custom(list) => list.join(","),
         };
+        let rgb_str = self.rgb_preset.map_or("none", RgbPreset::as_str);
         let content = format!(
-            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\n",
-            self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.right_offset_px, self.refresh_ms, mon_str
+            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\nrgb_preset={}\nrgb_brightness={}\n",
+            self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.right_offset_px, self.refresh_ms, mon_str, rgb_str, self.rgb_brightness
         );
         let _ = fs::write(path, content);
     }

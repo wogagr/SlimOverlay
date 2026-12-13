@@ -1,11 +1,64 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use crate::config::AppConfig;
-use crate::metrics::TelemetrySnapshot;
+use crate::metrics::{SystemInfoSnapshot, TelemetrySnapshot};
 use crate::monitors::DisplayMonitor;
 use crate::win32::*;
+
+pub const GRAPH_HISTORY_LEN: usize = 120;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageSample {
+    pub cpu_pct: f32,
+    pub ram_pct: f32,
+    pub gpu_pct: Option<f32>,
+    pub vram_pct: Option<f32>,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryHistory {
+    samples: VecDeque<UsageSample>,
+}
+
+impl TelemetryHistory {
+    pub fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(GRAPH_HISTORY_LEN + 1),
+        }
+    }
+
+    pub fn push(&mut self, snap: &TelemetrySnapshot) {
+        let vram_pct = match (snap.vram_used_gb, snap.vram_total_gb) {
+            (Some(u), Some(t)) if t > 0.0 => Some(((u / t) * 100.0).clamp(0.0, 100.0)),
+            _ => None,
+        };
+        let sample = UsageSample {
+            cpu_pct: snap.cpu_usage_pct.clamp(0.0, 100.0),
+            ram_pct: snap.ram_usage_pct.clamp(0.0, 100.0),
+            gpu_pct: snap.gpu_usage_pct.map(|v| v.clamp(0.0, 100.0)),
+            vram_pct,
+            net_rx_bps: snap.net_rx_bps.max(0.0),
+            net_tx_bps: snap.net_tx_bps.max(0.0),
+            disk_read_bps: snap.disk_read_bps.max(0.0),
+            disk_write_bps: snap.disk_write_bps.max(0.0),
+        };
+        if self.samples.len() >= GRAPH_HISTORY_LEN {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    pub fn latest(&self) -> Option<&UsageSample> {
+        self.samples.back()
+    }
+}
 
 struct Span {
     text: String,
@@ -386,6 +439,746 @@ impl OverlayRenderer {
             })
         }
     }
+
+    pub fn render_graph_to_monitor(
+        &self,
+        hwnd: HWND,
+        monitor: &DisplayMonitor,
+        overlay_rect: RECT,
+        history: &TelemetryHistory,
+        sys_info: Option<&SystemInfoSnapshot>,
+        cfg: &AppConfig,
+    ) {
+        unsafe {
+            let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
+            let scale = dpi as f32 / 96.0;
+
+            let ov_w = overlay_rect.right - overlay_rect.left;
+            let has_row1 = cfg.show_graph
+                && (cfg.graph_cpu || cfg.graph_ram || cfg.graph_gpu || cfg.graph_vram);
+            let has_row2 = cfg.show_graph
+                && (cfg.graph_net_in
+                    || cfg.graph_net_out
+                    || cfg.graph_disk_read
+                    || cfg.graph_disk_write);
+            let has_info = cfg.show_info_card && sys_info.is_some();
+            let graph_rows = usize::from(has_row1) + usize::from(has_row2);
+            if graph_rows == 0 && !has_info {
+                return;
+            }
+
+            let width = if cfg.graph_separate && !has_info {
+                ov_w.max((160.0 * scale).round() as i32)
+            } else {
+                ov_w.max((360.0 * scale).round() as i32)
+            };
+            let row_h = (84.0 * scale).round() as i32;
+            let info_h = (46.0 * scale).round() as i32;
+            let row_gap = (6.0 * scale).round() as i32;
+
+            let mut height = 0i32;
+            if graph_rows > 0 {
+                height += row_h * (graph_rows as i32) + row_gap * ((graph_rows as i32) - 1);
+            }
+            if has_info {
+                if height > 0 {
+                    height += row_gap;
+                }
+                height += info_h;
+            }
+            if width <= 0 || height <= 0 {
+                return;
+            }
+
+            let font_size = (9.5 * scale).max(8.0);
+            let mut font_reg = null_mut();
+            let mut font_bold = null_mut();
+            GdipCreateFont(
+                self.font_family,
+                font_size,
+                FontStyleRegular,
+                UnitPixel,
+                &mut font_reg,
+            );
+            GdipCreateFont(
+                self.font_family,
+                font_size,
+                FontStyleBold,
+                UnitPixel,
+                &mut font_bold,
+            );
+            if font_reg.is_null() || font_bold.is_null() {
+                if !font_reg.is_null() {
+                    GdipDeleteFont(font_reg);
+                }
+                if !font_bold.is_null() {
+                    GdipDeleteFont(font_bold);
+                }
+                return;
+            }
+
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dib.is_null() {
+                GdipDeleteFont(font_reg);
+                GdipDeleteFont(font_bold);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return;
+            }
+
+            let old_bmp = SelectObject(mem_dc, dib);
+
+            let mut g = null_mut();
+            if GdipCreateFromHDC(mem_dc, &mut g) == 0 && !g.is_null() {
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+                GdipGraphicsClear(g, 0x0000_0000);
+
+                type PctExtractor = fn(&UsageSample) -> Option<f32>;
+                type RateExtractor = fn(&UsageSample) -> f64;
+                struct PctSeries {
+                    name: &'static str,
+                    rgb: (u8, u8, u8),
+                    extract: PctExtractor,
+                }
+                struct RateSeries {
+                    name: &'static str,
+                    rgb: (u8, u8, u8),
+                    min_scale_bps: f64,
+                    extract: RateExtractor,
+                }
+
+                let mut row1_series: Vec<PctSeries> = Vec::with_capacity(4);
+                if has_row1 {
+                    if cfg.graph_cpu {
+                        row1_series.push(PctSeries {
+                            name: "CPU",
+                            rgb: (56, 189, 248), // Sky Cyan
+                            extract: |s| Some(s.cpu_pct),
+                        });
+                    }
+                    if cfg.graph_ram {
+                        row1_series.push(PctSeries {
+                            name: "RAM",
+                            rgb: (74, 222, 128), // Emerald Green
+                            extract: |s| Some(s.ram_pct),
+                        });
+                    }
+                    if cfg.graph_gpu {
+                        row1_series.push(PctSeries {
+                            name: "GPU",
+                            rgb: (251, 191, 36), // Amber Gold
+                            extract: |s| s.gpu_pct,
+                        });
+                    }
+                    if cfg.graph_vram {
+                        row1_series.push(PctSeries {
+                            name: "VRAM",
+                            rgb: (192, 132, 252), // Soft Violet
+                            extract: |s| s.vram_pct,
+                        });
+                    }
+                }
+
+                let mut row2_series: Vec<RateSeries> = Vec::with_capacity(4);
+                if has_row2 {
+                    if cfg.graph_net_in {
+                        row2_series.push(RateSeries {
+                            name: "NET ↓",
+                            rgb: (45, 212, 191), // Bright Teal
+                            min_scale_bps: 64.0 * 1024.0,
+                            extract: |s| s.net_rx_bps,
+                        });
+                    }
+                    if cfg.graph_net_out {
+                        row2_series.push(RateSeries {
+                            name: "NET ↑",
+                            rgb: (251, 113, 133), // Rose Pink
+                            min_scale_bps: 64.0 * 1024.0,
+                            extract: |s| s.net_tx_bps,
+                        });
+                    }
+                    if cfg.graph_disk_read {
+                        row2_series.push(RateSeries {
+                            name: "DSK R",
+                            rgb: (96, 165, 250), // Cornflower Blue
+                            min_scale_bps: 1024.0 * 1024.0,
+                            extract: |s| s.disk_read_bps,
+                        });
+                    }
+                    if cfg.graph_disk_write {
+                        row2_series.push(RateSeries {
+                            name: "DSK W",
+                            rgb: (251, 146, 60), // Warm Orange
+                            min_scale_bps: 1024.0 * 1024.0,
+                            extract: |s| s.disk_write_bps,
+                        });
+                    }
+                }
+
+                let latest = history.latest().copied().unwrap_or_default();
+                let radius = 6.0 * scale;
+                let layout = RectF {
+                    X: 0.0,
+                    Y: 0.0,
+                    Width: 400.0,
+                    Height: 24.0 * scale,
+                };
+
+                let draw_card_frame = |x: f32, y: f32, w: f32, h: f32| {
+                    let bg_path = create_rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius);
+                    if !bg_path.is_null() {
+                        let mut bg_brush = null_mut();
+                        GdipCreateSolidFill(argb(cfg.opacity, 15, 18, 25), &mut bg_brush);
+                        if !bg_brush.is_null() {
+                            GdipFillPath(g, bg_brush, bg_path);
+                            GdipDeleteBrush(bg_brush);
+                        }
+                        let mut border_pen = null_mut();
+                        GdipCreatePen1(argb(42, 255, 255, 255), 1.0, UnitPixel, &mut border_pen);
+                        if !border_pen.is_null() {
+                            GdipDrawPath(g, border_pen, bg_path);
+                            GdipDeletePen(border_pen);
+                        }
+                        GdipDeletePath(bg_path);
+                    }
+                };
+
+                let draw_plot_backdrop = |plot_left: f32, plot_top: f32, plot_w: f32, plot_h: f32| {
+                    let plot_path =
+                        create_rounded_rect(plot_left, plot_top, plot_w, plot_h, 3.0 * scale);
+                    if !plot_path.is_null() {
+                        let mut plot_bg = null_mut();
+                        GdipCreateSolidFill(argb(65, 5, 8, 14), &mut plot_bg);
+                        if !plot_bg.is_null() {
+                            GdipFillPath(g, plot_bg, plot_path);
+                            GdipDeleteBrush(plot_bg);
+                        }
+                        GdipDeletePath(plot_path);
+                    }
+
+                    let plot_right = plot_left + plot_w;
+                    let plot_bot = plot_top + plot_h;
+                    let mut grid_pen = null_mut();
+                    GdipCreatePen1(argb(26, 255, 255, 255), 1.0, UnitPixel, &mut grid_pen);
+                    if !grid_pen.is_null() {
+                        for pct in [25.0f32, 50.0, 75.0] {
+                            let gy = plot_bot - (pct / 100.0) * plot_h;
+                            GdipDrawLine(g, grid_pen, plot_left + 1.0, gy, plot_right - 1.0, gy);
+                        }
+                        GdipDeletePen(grid_pen);
+                    }
+                };
+
+                let draw_norm_series = |plot_left: f32,
+                                        plot_top: f32,
+                                        plot_w: f32,
+                                        plot_h: f32,
+                                        rgb: (u8, u8, u8),
+                                        norm_fn: &dyn Fn(&UsageSample) -> Option<f32>,
+                                        fill_solid: bool| {
+                    let len = history.samples.len();
+                    if len < 2 {
+                        return;
+                    }
+                    let plot_right = plot_left + plot_w;
+                    let plot_bot = plot_top + plot_h;
+                    let denom = (GRAPH_HISTORY_LEN - 1) as f32;
+
+                    let mut segments: Vec<Vec<(f32, f32)>> = Vec::new();
+                    let mut cur_seg: Vec<(f32, f32)> = Vec::new();
+                    for (i, sample) in history.samples.iter().enumerate() {
+                        let x = plot_right - ((len - 1 - i) as f32 / denom) * plot_w;
+                        if let Some(norm) = norm_fn(sample) {
+                            let y = plot_bot - norm.clamp(0.0, 1.0) * plot_h;
+                            cur_seg.push((x, y));
+                        } else if !cur_seg.is_empty() {
+                            segments.push(std::mem::take(&mut cur_seg));
+                        }
+                    }
+                    if !cur_seg.is_empty() {
+                        segments.push(cur_seg);
+                    }
+
+                    let line_color = argb(255, rgb.0, rgb.1, rgb.2);
+                    let fill_color = argb(190, rgb.0, rgb.1, rgb.2);
+
+                    if fill_solid {
+                        let mut fill_brush = null_mut();
+                        GdipCreateSolidFill(fill_color, &mut fill_brush);
+                        if !fill_brush.is_null() {
+                            for seg in &segments {
+                                if seg.len() < 2 {
+                                    continue;
+                                }
+                                let mut path = null_mut();
+                                if GdipCreatePath(FillModeAlternate, &mut path) == 0
+                                    && !path.is_null()
+                                {
+                                    let first = seg[0];
+                                    let last = seg[seg.len() - 1];
+                                    GdipAddPathLine(path, first.0, plot_bot, first.0, first.1);
+                                    for pair in seg.windows(2) {
+                                        GdipAddPathLine(
+                                            path, pair[0].0, pair[0].1, pair[1].0, pair[1].1,
+                                        );
+                                    }
+                                    GdipAddPathLine(path, last.0, last.1, last.0, plot_bot);
+                                    GdipClosePathFigure(path);
+                                    GdipFillPath(g, fill_brush, path);
+                                    GdipDeletePath(path);
+                                }
+                            }
+                            GdipDeleteBrush(fill_brush);
+                        }
+                    }
+
+                    let mut pen = null_mut();
+                    GdipCreatePen1(line_color, 1.6 * scale, UnitPixel, &mut pen);
+                    if !pen.is_null() {
+                        for seg in &segments {
+                            for pair in seg.windows(2) {
+                                GdipDrawLine(g, pen, pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+                            }
+                        }
+                        GdipDeletePen(pen);
+                    }
+                };
+
+                let draw_legend_text =
+                    |lx: f32, legend_y: f32, txt: &str, rgb: (u8, u8, u8)| -> f32 {
+                        let swatch_sz = 6.0 * scale;
+                        let sw_y = legend_y + (font_size * 1.15 - swatch_sz) * 0.5;
+                        let sw_path =
+                            create_rounded_rect(lx, sw_y, swatch_sz, swatch_sz, 1.5 * scale);
+                        if !sw_path.is_null() {
+                            let mut sw_brush = null_mut();
+                            GdipCreateSolidFill(argb(255, rgb.0, rgb.1, rgb.2), &mut sw_brush);
+                            if !sw_brush.is_null() {
+                                GdipFillPath(g, sw_brush, sw_path);
+                                GdipDeleteBrush(sw_brush);
+                            }
+                            GdipDeletePath(sw_path);
+                        }
+                        let tx = lx + swatch_sz + 4.0 * scale;
+                        let wtxt: Vec<u16> = txt.encode_utf16().collect();
+                        let mut bbox = RectF::default();
+                        GdipMeasureString(
+                            g,
+                            wtxt.as_ptr(),
+                            wtxt.len() as i32,
+                            font_bold,
+                            &layout,
+                            self.string_format,
+                            &mut bbox,
+                            null_mut(),
+                            null_mut(),
+                        );
+                        let mut txt_brush = null_mut();
+                        GdipCreateSolidFill(argb(235, 226, 232, 240), &mut txt_brush);
+                        if !txt_brush.is_null() {
+                            let rect = RectF {
+                                X: tx,
+                                Y: legend_y,
+                                Width: bbox.Width + 4.0,
+                                Height: 20.0 * scale,
+                            };
+                            GdipDrawString(
+                                g,
+                                wtxt.as_ptr(),
+                                wtxt.len() as i32,
+                                font_bold,
+                                &rect,
+                                self.string_format,
+                                txt_brush,
+                            );
+                            GdipDeleteBrush(txt_brush);
+                        }
+                        tx + bbox.Width
+                    };
+
+                let row_h_f = row_h as f32;
+                let row_gap_f = row_gap as f32;
+                let mut cur_y = 0.0f32;
+
+                // Row 1: CPU / RAM / GPU / VRAM (0..100%)
+                if !row1_series.is_empty() {
+                    if cfg.graph_separate {
+                        let n = row1_series.len();
+                        let card_gap = 6.0 * scale;
+                        let card_w = ((width as f32) - card_gap * (n as f32 - 1.0)) / (n as f32);
+                        let pad_x = 8.0 * scale;
+                        let legend_y = cur_y + 4.0 * scale;
+                        let plot_top = cur_y + 20.0 * scale;
+                        let plot_h = (row_h_f - 27.0 * scale).max(1.0);
+
+                        for (idx, s) in row1_series.iter().enumerate() {
+                            let cx = idx as f32 * (card_w + card_gap);
+                            draw_card_frame(cx, cur_y, card_w, row_h_f);
+                            let txt = match (s.extract)(&latest) {
+                                Some(v) => format!("{} {:>3.0}%", s.name, v),
+                                None => format!("{}  --%", s.name),
+                            };
+                            draw_legend_text(cx + pad_x, legend_y, &txt, s.rgb);
+
+                            let plot_left = cx + pad_x;
+                            let plot_w = (card_w - pad_x * 2.0).max(1.0);
+                            draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
+                            let ext = s.extract;
+                            draw_norm_series(
+                                plot_left,
+                                plot_top,
+                                plot_w,
+                                plot_h,
+                                s.rgb,
+                                &move |sm| ext(sm).map(|v| v / 100.0),
+                                true,
+                            );
+                        }
+                    } else {
+                        draw_card_frame(0.0, cur_y, width as f32, row_h_f);
+                        let pad_x = 10.0 * scale;
+                        let legend_y = cur_y + 4.0 * scale;
+                        let mut lx = pad_x;
+                        for s in &row1_series {
+                            let txt = match (s.extract)(&latest) {
+                                Some(v) => format!("{} {:>3.0}%", s.name, v),
+                                None => format!("{}  --%", s.name),
+                            };
+                            let end_x = draw_legend_text(lx, legend_y, &txt, s.rgb);
+                            lx = end_x + 12.0 * scale;
+                        }
+
+                        let plot_left = pad_x;
+                        let plot_w = ((width as f32) - pad_x * 2.0).max(1.0);
+                        let plot_top = cur_y + 20.0 * scale;
+                        let plot_h = (row_h_f - 27.0 * scale).max(1.0);
+                        draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
+
+                        for s in row1_series.iter().rev() {
+                            let ext = s.extract;
+                            draw_norm_series(
+                                plot_left,
+                                plot_top,
+                                plot_w,
+                                plot_h,
+                                s.rgb,
+                                &move |sm| ext(sm).map(|v| v / 100.0),
+                                false,
+                            );
+                        }
+                    }
+                    cur_y += row_h_f + row_gap_f;
+                }
+
+                // Row 2: Network In / Network Out / Disk Read / Disk Write (auto-scaled throughput)
+                if !row2_series.is_empty() {
+                    if cfg.graph_separate {
+                        let n = row2_series.len();
+                        let card_gap = 6.0 * scale;
+                        let card_w = ((width as f32) - card_gap * (n as f32 - 1.0)) / (n as f32);
+                        let pad_x = 8.0 * scale;
+                        let legend_y = cur_y + 4.0 * scale;
+                        let plot_top = cur_y + 20.0 * scale;
+                        let plot_h = (row_h_f - 27.0 * scale).max(1.0);
+
+                        for (idx, s) in row2_series.iter().enumerate() {
+                            let cx = idx as f32 * (card_w + card_gap);
+                            draw_card_frame(cx, cur_y, card_w, row_h_f);
+                            let cur_val = (s.extract)(&latest);
+                            let txt = format!("{} {}", s.name, format_rate_compact(cur_val));
+                            draw_legend_text(cx + pad_x, legend_y, &txt, s.rgb);
+
+                            let peak = history
+                                .samples
+                                .iter()
+                                .map(|sm| (s.extract)(sm))
+                                .fold(0.0f64, f64::max);
+                            let max_bps = (peak * 1.15).max(s.min_scale_bps);
+
+                            let plot_left = cx + pad_x;
+                            let plot_w = (card_w - pad_x * 2.0).max(1.0);
+                            draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
+                            let ext = s.extract;
+                            draw_norm_series(
+                                plot_left,
+                                plot_top,
+                                plot_w,
+                                plot_h,
+                                s.rgb,
+                                &move |sm| Some((ext(sm) / max_bps) as f32),
+                                true,
+                            );
+                        }
+                    } else {
+                        draw_card_frame(0.0, cur_y, width as f32, row_h_f);
+                        let pad_x = 10.0 * scale;
+                        let legend_y = cur_y + 4.0 * scale;
+                        let mut lx = pad_x;
+                        let mut shared_peak = 0.0f64;
+                        let mut shared_floor: f64 = 64.0 * 1024.0;
+                        for s in &row2_series {
+                            let cur_val = (s.extract)(&latest);
+                            let txt = format!("{} {}", s.name, format_rate_compact(cur_val));
+                            let end_x = draw_legend_text(lx, legend_y, &txt, s.rgb);
+                            lx = end_x + 12.0 * scale;
+
+                            shared_floor = shared_floor.max(s.min_scale_bps);
+                            for sm in &history.samples {
+                                shared_peak = shared_peak.max((s.extract)(sm));
+                            }
+                        }
+                        let max_bps = (shared_peak * 1.15).max(shared_floor);
+
+                        let plot_left = pad_x;
+                        let plot_w = ((width as f32) - pad_x * 2.0).max(1.0);
+                        let plot_top = cur_y + 20.0 * scale;
+                        let plot_h = (row_h_f - 27.0 * scale).max(1.0);
+                        draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
+
+                        for s in row2_series.iter().rev() {
+                            let ext = s.extract;
+                            draw_norm_series(
+                                plot_left,
+                                plot_top,
+                                plot_w,
+                                plot_h,
+                                s.rgb,
+                                &move |sm| Some((ext(sm) / max_bps) as f32),
+                                false,
+                            );
+                        }
+                    }
+                    cur_y += row_h_f + row_gap_f;
+                }
+
+                // System Info Card (Time, Uptime, IP, TCP Connections, Tasks, Threads, Handles, Commit, C: Free)
+                if let Some(info) = sys_info.filter(|_| has_info) {
+                    let card_h_f = info_h as f32;
+                    draw_card_frame(0.0, cur_y, width as f32, card_h_f);
+
+                    let label_col = argb(255, 148, 163, 184); // slate-400
+                    let val_col = argb(255, 241, 245, 249); // slate-100
+                    let cyan_col = argb(255, 56, 189, 248);
+                    let green_col = argb(255, 74, 222, 128);
+                    let amber_col = argb(255, 251, 191, 36);
+
+                    let mut div_pen = null_mut();
+                    GdipCreatePen1(argb(38, 255, 255, 255), 1.0, UnitPixel, &mut div_pen);
+
+                    let draw_kv_row = |ry: f32, items: &[(&str, String, ARGB)]| {
+                        let pad_x = 10.0 * scale;
+                        let div_pad = 8.0 * scale;
+                        let max_x = (width as f32) - pad_x;
+                        let mut rx = pad_x;
+
+                        for (idx, (lbl, val, vcol)) in items.iter().enumerate() {
+                            if idx > 0 {
+                                rx += div_pad;
+                                if rx >= max_x - 20.0 * scale {
+                                    break;
+                                }
+                                if !div_pen.is_null() {
+                                    GdipDrawLine(
+                                        g,
+                                        div_pen,
+                                        rx,
+                                        ry + 2.0 * scale,
+                                        rx,
+                                        ry + font_size * 1.15,
+                                    );
+                                }
+                                rx += 1.0 * scale + div_pad;
+                            }
+
+                            let lbl_s = format!("{} ", lbl);
+                            let w_lbl: Vec<u16> = lbl_s.encode_utf16().collect();
+                            let w_val: Vec<u16> = val.encode_utf16().collect();
+                            let mut b_lbl = RectF::default();
+                            let mut b_val = RectF::default();
+                            GdipMeasureString(
+                                g,
+                                w_lbl.as_ptr(),
+                                w_lbl.len() as i32,
+                                font_reg,
+                                &layout,
+                                self.string_format,
+                                &mut b_lbl,
+                                null_mut(),
+                                null_mut(),
+                            );
+                            GdipMeasureString(
+                                g,
+                                w_val.as_ptr(),
+                                w_val.len() as i32,
+                                font_bold,
+                                &layout,
+                                self.string_format,
+                                &mut b_val,
+                                null_mut(),
+                                null_mut(),
+                            );
+                            if rx + b_lbl.Width + b_val.Width > max_x && idx > 0 {
+                                break;
+                            }
+
+                            let mut lb = null_mut();
+                            GdipCreateSolidFill(label_col, &mut lb);
+                            if !lb.is_null() {
+                                let r = RectF {
+                                    X: rx,
+                                    Y: ry,
+                                    Width: b_lbl.Width + 4.0,
+                                    Height: 18.0 * scale,
+                                };
+                                GdipDrawString(
+                                    g,
+                                    w_lbl.as_ptr(),
+                                    w_lbl.len() as i32,
+                                    font_reg,
+                                    &r,
+                                    self.string_format,
+                                    lb,
+                                );
+                                GdipDeleteBrush(lb);
+                            }
+                            rx += b_lbl.Width;
+
+                            let mut vb = null_mut();
+                            GdipCreateSolidFill(*vcol, &mut vb);
+                            if !vb.is_null() {
+                                let r = RectF {
+                                    X: rx,
+                                    Y: ry,
+                                    Width: b_val.Width + 4.0,
+                                    Height: 18.0 * scale,
+                                };
+                                GdipDrawString(
+                                    g,
+                                    w_val.as_ptr(),
+                                    w_val.len() as i32,
+                                    font_bold,
+                                    &r,
+                                    self.string_format,
+                                    vb,
+                                );
+                                GdipDeleteBrush(vb);
+                            }
+                            rx += b_val.Width;
+                        }
+                    };
+
+                    let time_val = format!("{} ({})", info.time_str, info.date_str);
+                    let up_val = format_uptime(info.uptime_secs);
+                    let tcp_val = format!("{} est ({})", info.tcp_established, info.tcp_total);
+                    let row_top = [
+                        ("TIME", time_val, cyan_col),
+                        ("UP", up_val, val_col),
+                        ("IP", info.ip_addr.clone(), green_col),
+                        ("TCP", tcp_val, val_col),
+                    ];
+
+                    let handles_val = if info.handle_count >= 1000 {
+                        format!("{:.1}k", info.handle_count as f64 / 1000.0)
+                    } else {
+                        info.handle_count.to_string()
+                    };
+                    let commit_val =
+                        format!("{:.1}/{:.0}G", info.commit_used_gb, info.commit_limit_gb);
+                    let c_val = match info.c_free_gb {
+                        Some(f) if f >= 1000.0 => format!("{:.2}T free", f / 1024.0),
+                        Some(f) => format!("{:.0}G free", f),
+                        None => "--".to_string(),
+                    };
+                    let c_col = match info.c_free_gb {
+                        Some(f) if f < 30.0 => amber_col,
+                        _ => val_col,
+                    };
+                    let row_bot = [
+                        ("TASKS", info.process_count.to_string(), val_col),
+                        ("THREADS", info.thread_count.to_string(), val_col),
+                        ("HANDLES", handles_val, val_col),
+                        ("COMMIT", commit_val, val_col),
+                        ("C:", c_val, c_col),
+                    ];
+
+                    let row1_y = cur_y + 6.0 * scale;
+                    let row2_y = cur_y + 25.0 * scale;
+                    draw_kv_row(row1_y, &row_top);
+                    draw_kv_row(row2_y, &row_bot);
+
+                    if !div_pen.is_null() {
+                        GdipDeletePen(div_pen);
+                    }
+                }
+
+                GdipDeleteGraphics(g);
+            }
+
+            let gap = (4.0 * scale).round() as i32;
+            let pos_x = (overlay_rect.right - width).max(monitor.rect.left);
+            let pos_y = overlay_rect.bottom + gap;
+
+            let dst_pt = POINT { x: pos_x, y: pos_y };
+            let win_sz = SIZE {
+                cx: width,
+                cy: height,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA,
+            };
+
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &dst_pt,
+                &win_sz,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+
+            let insert_after = if cfg.graph_always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_BOTTOM
+            };
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            GdipDeleteFont(font_reg);
+            GdipDeleteFont(font_bold);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+    }
 }
 
 impl Drop for OverlayRenderer {
@@ -724,4 +1517,20 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
     }
 
     groups
+}
+
+fn format_rate_compact(bps: f64) -> String {
+    format!("{}/s", format_rate(bps).trim())
+}
+
+fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_s = secs % 60;
+    if days > 0 {
+        format!("{}d {:02}h {:02}m", days, hours, mins)
+    } else {
+        format!("{:02}h {:02}m {:02}s", hours, mins, rem_s)
+    }
 }

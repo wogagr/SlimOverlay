@@ -4,6 +4,7 @@ use std::ptr::null;
 use crate::config::{AppConfig, MonitorSelection};
 use crate::metrics::TelemetrySnapshot;
 use crate::monitors::{is_monitor_active, DisplayMonitor};
+use crate::rgb::RgbPreset;
 use crate::win32::*;
 
 pub const WM_TRAY_ICON: UINT = WM_APP + 1;
@@ -18,6 +19,18 @@ pub const CMD_TOGGLE_DISK: usize = 2005;
 pub const CMD_TOGGLE_AUTOSTART: usize = 2006;
 pub const CMD_TOGGLE_HIDE_ON_HOVER: usize = 2007;
 pub const CMD_TOGGLE_TASKBAR_ICONS: usize = 2008;
+pub const CMD_TOGGLE_GRAPH: usize = 2009;
+pub const CMD_TOGGLE_GRAPH_TOPMOST: usize = 2013;
+pub const CMD_GRAPH_CPU: usize = 2014;
+pub const CMD_GRAPH_RAM: usize = 2015;
+pub const CMD_GRAPH_GPU: usize = 2016;
+pub const CMD_GRAPH_VRAM: usize = 2017;
+pub const CMD_GRAPH_SEPARATE: usize = 2018;
+pub const CMD_GRAPH_NET_IN: usize = 2080;
+pub const CMD_GRAPH_NET_OUT: usize = 2081;
+pub const CMD_GRAPH_DISK_READ: usize = 2082;
+pub const CMD_GRAPH_DISK_WRITE: usize = 2083;
+pub const CMD_TOGGLE_INFO_CARD: usize = 2084;
 pub const CMD_OFFSET_DEFAULT: usize = 2010;
 pub const CMD_OFFSET_WIDE: usize = 2011;
 pub const CMD_OFFSET_EDGE: usize = 2012;
@@ -31,6 +44,15 @@ pub const CMD_MON_PRIMARY: usize = 2040;
 pub const CMD_MON_ALL: usize = 2041;
 pub const CMD_MON_TOGGLE_BASE: usize = 2050;
 pub const CMD_MON_TOGGLE_MAX: usize = 2065;
+pub const CMD_RGB_OFF: usize = 2070;
+pub const CMD_RGB_RED: usize = 2071;
+pub const CMD_RGB_GREEN: usize = 2072;
+pub const CMD_RGB_BLUE: usize = 2073;
+pub const CMD_RGB_COPY_STATUS: usize = 2074;
+pub const CMD_RGB_BRIGHT_20: usize = 2075;
+pub const CMD_RGB_BRIGHT_50: usize = 2076;
+pub const CMD_RGB_BRIGHT_100: usize = 2077;
+pub const CMD_RGB_REAPPLY: usize = 2078;
 pub const CMD_RESTART_ADMIN: usize = 2090;
 pub const CMD_EXIT: usize = 2099;
 
@@ -136,6 +158,8 @@ pub fn show_tray_context_menu(
     monitors: &[DisplayMonitor],
     needs_admin_for_cpu_temp: bool,
     autostart_enabled: bool,
+    rgb_supported: bool,
+    rgb_hint: Option<&str>,
 ) {
     unsafe {
         let menu = CreatePopupMenu();
@@ -171,11 +195,50 @@ pub fn show_tray_context_menu(
         add_item(menu, CMD_TOGGLE_DISK, "Show Disk", cfg.show_disk);
         add_item(
             menu,
+            CMD_TOGGLE_INFO_CARD,
+            "Show System Info Card",
+            cfg.show_info_card,
+        );
+        add_item(
+            menu,
             CMD_TOGGLE_HIDE_ON_HOVER,
             "Hide on Mouse Hover",
             cfg.hide_on_hover,
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+        // Usage Graph submenu
+        let graph_menu = CreatePopupMenu();
+        add_item(graph_menu, CMD_TOGGLE_GRAPH, "Show Usage Graph", cfg.show_graph);
+        add_item(
+            graph_menu,
+            CMD_TOGGLE_GRAPH_TOPMOST,
+            "Always on Top",
+            cfg.graph_always_on_top,
+        );
+        add_item(
+            graph_menu,
+            CMD_GRAPH_SEPARATE,
+            "Separate Mini Graphs",
+            cfg.graph_separate,
+        );
+        AppendMenuW(graph_menu, MF_SEPARATOR, 0, null());
+        add_item(graph_menu, CMD_GRAPH_CPU, "CPU", cfg.graph_cpu);
+        add_item(graph_menu, CMD_GRAPH_RAM, "RAM", cfg.graph_ram);
+        add_item(graph_menu, CMD_GRAPH_GPU, "GPU", cfg.graph_gpu);
+        add_item(graph_menu, CMD_GRAPH_VRAM, "VRAM", cfg.graph_vram);
+        AppendMenuW(graph_menu, MF_SEPARATOR, 0, null());
+        add_item(graph_menu, CMD_GRAPH_NET_IN, "Network In", cfg.graph_net_in);
+        add_item(graph_menu, CMD_GRAPH_NET_OUT, "Network Out", cfg.graph_net_out);
+        add_item(graph_menu, CMD_GRAPH_DISK_READ, "Disk Read", cfg.graph_disk_read);
+        add_item(
+            graph_menu,
+            CMD_GRAPH_DISK_WRITE,
+            "Disk Write",
+            cfg.graph_disk_write,
+        );
+        let graph_label = to_wide("Usage Graph");
+        AppendMenuW(menu, MF_POPUP, graph_menu as usize, graph_label.as_ptr());
 
         // Monitors submenu
         let mon_menu = CreatePopupMenu();
@@ -256,6 +319,69 @@ pub fn show_tray_context_menu(
         );
         let rate_label = to_wide("Refresh Rate");
         AppendMenuW(menu, MF_POPUP, rate_menu as usize, rate_label.as_ptr());
+
+        // RGB Lighting submenu (disabled if no compatible native RGB hardware is detected)
+        if rgb_supported {
+            let rgb_menu = CreatePopupMenu();
+            add_item(
+                rgb_menu,
+                CMD_RGB_OFF,
+                "Off",
+                cfg.rgb_preset == Some(RgbPreset::Off),
+            );
+            add_item(
+                rgb_menu,
+                CMD_RGB_RED,
+                "Red",
+                cfg.rgb_preset == Some(RgbPreset::Red),
+            );
+            add_item(
+                rgb_menu,
+                CMD_RGB_GREEN,
+                "Green",
+                cfg.rgb_preset == Some(RgbPreset::Green),
+            );
+            add_item(
+                rgb_menu,
+                CMD_RGB_BLUE,
+                "Blue",
+                cfg.rgb_preset == Some(RgbPreset::Blue),
+            );
+            AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
+            add_item(
+                rgb_menu,
+                CMD_RGB_BRIGHT_20,
+                "Brightness: 20%",
+                cfg.rgb_brightness <= 30,
+            );
+            add_item(
+                rgb_menu,
+                CMD_RGB_BRIGHT_50,
+                "Brightness: 50%",
+                cfg.rgb_brightness > 30 && cfg.rgb_brightness <= 75,
+            );
+            add_item(
+                rgb_menu,
+                CMD_RGB_BRIGHT_100,
+                "Brightness: 100%",
+                cfg.rgb_brightness > 75,
+            );
+            if cfg.rgb_preset.is_some() {
+                AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
+                add_item(rgb_menu, CMD_RGB_REAPPLY, "Re-apply Current", false);
+            }
+            if let Some(hint) = rgb_hint {
+                AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
+                let label = format!("{} (Click to copy)", hint);
+                let w_hint = to_wide(&label);
+                AppendMenuW(rgb_menu, MF_STRING, CMD_RGB_COPY_STATUS, w_hint.as_ptr());
+            }
+            let rgb_label = to_wide("RGB Lighting");
+            AppendMenuW(menu, MF_POPUP, rgb_menu as usize, rgb_label.as_ptr());
+        } else {
+            let rgb_label = to_wide("RGB Lighting (Incompatible Hardware)");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, rgb_label.as_ptr());
+        }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add_item(

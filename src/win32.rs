@@ -46,6 +46,7 @@ pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
 
 // Window messages
 pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_WINDOWPOSCHANGING: UINT = 0x0046;
 pub const WM_DISPLAYCHANGE: UINT = 0x007E;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
@@ -60,9 +61,13 @@ pub const SW_HIDE: INT = 0;
 pub const SW_SHOWNOACTIVATE: INT = 4;
 
 // SetWindowPos
+pub const HWND_TOP: HWND = 0isize as HWND;
+pub const HWND_BOTTOM: HWND = 1isize as HWND;
 pub const HWND_TOPMOST: HWND = (-1isize) as HWND;
+pub const HWND_NOTOPMOST: HWND = (-2isize) as HWND;
 pub const SWP_NOSIZE: UINT = 0x0001;
 pub const SWP_NOMOVE: UINT = 0x0002;
+pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
 
@@ -103,6 +108,7 @@ pub const LR_DEFAULTSIZE: UINT = 0x0040;
 
 // Menu flags
 pub const MF_STRING: UINT = 0x0000_0000;
+pub const MF_GRAYED: UINT = 0x0000_0001;
 pub const MF_SEPARATOR: UINT = 0x0000_0800;
 pub const MF_CHECKED: UINT = 0x0000_0008;
 pub const MF_UNCHECKED: UINT = 0x0000_0000;
@@ -121,6 +127,17 @@ pub const MDT_EFFECTIVE_DPI: UINT = 0;
 
 pub type MONITORENUMPROC =
     Option<unsafe extern "system" fn(HANDLE, HDC, *mut RECT, LPARAM) -> BOOL>;
+
+#[repr(C)]
+pub struct WINDOWPOS {
+    pub hwnd: HWND,
+    pub hwndInsertAfter: HWND,
+    pub x: INT,
+    pub y: INT,
+    pub cx: INT,
+    pub cy: INT,
+    pub flags: UINT,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -541,6 +558,13 @@ extern "system" {
     ) -> GpStatus;
     pub fn GdipCreatePath(brushMode: i32, path: *mut *mut GpPath) -> GpStatus;
     pub fn GdipDeletePath(path: *mut GpPath) -> GpStatus;
+    pub fn GdipAddPathLine(
+        path: *mut GpPath,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> GpStatus;
     pub fn GdipAddPathArc(
         path: *mut GpPath,
         x: f32,
@@ -663,9 +687,83 @@ pub struct MIB_IFROW {
     pub bDescr: [BYTE; 256],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MIB_IPADDRROW {
+    pub dwAddr: DWORD,
+    pub dwIndex: DWORD,
+    pub dwMask: DWORD,
+    pub dwBCastAddr: DWORD,
+    pub dwReasmSize: DWORD,
+    pub unused1: u16,
+    pub wType: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MIB_TCPROW {
+    pub dwState: DWORD,
+    pub dwLocalAddr: DWORD,
+    pub dwLocalPort: DWORD,
+    pub dwRemoteAddr: DWORD,
+    pub dwRemotePort: DWORD,
+}
+
+pub const MIB_TCP_STATE_ESTAB: DWORD = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEMTIME {
+    pub wYear: WORD,
+    pub wMonth: WORD,
+    pub wDayOfWeek: WORD,
+    pub wDay: WORD,
+    pub wHour: WORD,
+    pub wMinute: WORD,
+    pub wSecond: WORD,
+    pub wMilliseconds: WORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PERFORMANCE_INFORMATION {
+    pub cb: DWORD,
+    pub CommitTotal: usize,
+    pub CommitLimit: usize,
+    pub CommitPeak: usize,
+    pub PhysicalTotal: usize,
+    pub PhysicalAvailable: usize,
+    pub SystemCache: usize,
+    pub KernelTotal: usize,
+    pub KernelPaged: usize,
+    pub KernelNonpaged: usize,
+    pub PageSize: usize,
+    pub HandleCount: DWORD,
+    pub ProcessCount: DWORD,
+    pub ThreadCount: DWORD,
+}
+
 #[link(name = "iphlpapi")]
 extern "system" {
     pub fn GetIfTable(pIfTable: *mut c_void, pdwSize: *mut ULONG, bOrder: BOOL) -> DWORD;
+    pub fn GetIpAddrTable(pIpAddrTable: *mut c_void, pdwSize: *mut ULONG, bOrder: BOOL) -> DWORD;
+    pub fn GetTcpTable(pTcpTable: *mut c_void, pdwSize: *mut ULONG, bOrder: BOOL) -> DWORD;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn GetTickCount64() -> u64;
+    pub fn GetDiskFreeSpaceExW(
+        lpDirectoryName: *const u16,
+        lpFreeBytesAvailableToCaller: *mut u64,
+        lpTotalNumberOfBytes: *mut u64,
+        lpTotalNumberOfFreeBytes: *mut u64,
+    ) -> BOOL;
+    pub fn K32GetPerformanceInfo(
+        pPerformanceInformation: *mut PERFORMANCE_INFORMATION,
+        cb: DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "ntdll")]
@@ -724,6 +822,50 @@ extern "system" {
         lpftLastWriteTime: *mut FILETIME,
     ) -> LONG;
     pub fn RegCloseKey(hKey: HKEY) -> LONG;
+}
+
+pub const CF_UNICODETEXT: UINT = 13;
+pub const GMEM_MOVEABLE: UINT = 0x0002;
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
+    pub fn EmptyClipboard() -> BOOL;
+    pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
+    pub fn CloseClipboard() -> BOOL;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HANDLE;
+    pub fn GlobalLock(hMem: HANDLE) -> *mut c_void;
+    pub fn GlobalUnlock(hMem: HANDLE) -> BOOL;
+    pub fn GlobalFree(hMem: HANDLE) -> HANDLE;
+}
+
+pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
+    let wide = to_wide(text);
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !hmem.is_null() {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                GlobalUnlock(hmem);
+                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                    GlobalFree(hmem);
+                }
+            } else {
+                GlobalFree(hmem);
+            }
+        }
+        CloseClipboard();
+    }
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {

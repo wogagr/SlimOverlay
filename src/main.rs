@@ -6,6 +6,7 @@ mod metrics;
 mod monitors;
 mod pawnio;
 mod render;
+mod rgb;
 mod taskbar_icons;
 mod tray;
 mod win32;
@@ -16,9 +17,10 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use config::{AppConfig, MonitorSelection};
-use metrics::TelemetryCollector;
+use metrics::{sample_system_info, TelemetryCollector};
 use monitors::{active_monitors, enumerate_monitors, toggle_monitor, DisplayMonitor};
-use render::OverlayRenderer;
+use render::{OverlayRenderer, TelemetryHistory};
+use rgb::{RgbController, RgbPreset};
 use tray::*;
 use win32::*;
 
@@ -27,10 +29,12 @@ const TIMER_HOVER: usize = 2;
 const HOVER_POLL_MS: u32 = 60;
 const HOVER_PAD_PX: i32 = 4;
 const OVERLAY_CLASS_NAME: &str = "SlimOverlay2BarClass";
+const GRAPH_CLASS_NAME: &str = "SlimOverlay2GraphClass";
 const CTRL_CLASS_NAME: &str = "SlimOverlay2CtrlClass";
 
 struct OverlayInstance {
     hwnd: HWND,
+    graph_hwnd: HWND,
     rect: RECT,
     hidden_by_hover: bool,
 }
@@ -43,7 +47,9 @@ struct AppState {
     mutex: HANDLE,
     config: AppConfig,
     collector: TelemetryCollector,
+    history: TelemetryHistory,
     renderer: OverlayRenderer,
+    rgb: RgbController,
     tray: TrayIcon,
     wm_taskbar_created: UINT,
     needs_admin_for_cpu_temp: bool,
@@ -54,6 +60,9 @@ impl Drop for AppState {
     fn drop(&mut self) {
         unsafe {
             for ov in &self.overlays {
+                if !ov.graph_hwnd.is_null() {
+                    DestroyWindow(ov.graph_hwnd);
+                }
                 if !ov.hwnd.is_null() {
                     DestroyWindow(ov.hwnd);
                 }
@@ -93,9 +102,70 @@ unsafe fn create_overlay_window(hinstance: HINSTANCE) -> HWND {
     )
 }
 
+unsafe fn create_graph_window(hinstance: HINSTANCE, always_on_top: bool) -> HWND {
+    let mut ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if always_on_top {
+        ex_style |= WS_EX_TOPMOST;
+    }
+    CreateWindowExW(
+        ex_style,
+        to_wide(GRAPH_CLASS_NAME).as_ptr(),
+        to_wide("Slim Overlay 2 Graph").as_ptr(),
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        hinstance,
+        null(),
+    )
+}
+
+unsafe fn apply_graph_zorder(hwnd: HWND, always_on_top: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    if always_on_top {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    } else {
+        // Clear WS_EX_TOPMOST first so HWND_BOTTOM places it behind all normal desktop windows
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
     while state.overlays.len() > target_count {
         if let Some(ov) = state.overlays.pop() {
+            if !ov.graph_hwnd.is_null() {
+                DestroyWindow(ov.graph_hwnd);
+            }
             DestroyWindow(ov.hwnd);
         }
     }
@@ -106,9 +176,23 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
         }
         state.overlays.push(OverlayInstance {
             hwnd: h,
+            graph_hwnd: null_mut(),
             rect: RECT::default(),
             hidden_by_hover: false,
         });
+    }
+
+    let want_panel = state.config.visible && (state.config.show_graph || state.config.show_info_card);
+    for ov in &mut state.overlays {
+        if want_panel {
+            if ov.graph_hwnd.is_null() {
+                ov.graph_hwnd =
+                    create_graph_window(state.hinstance, state.config.graph_always_on_top);
+            }
+        } else if !ov.graph_hwnd.is_null() {
+            DestroyWindow(ov.graph_hwnd);
+            ov.graph_hwnd = null_mut();
+        }
     }
 }
 
@@ -165,6 +249,7 @@ fn update_hover_state(state: &mut AppState) {
 
 fn update_overlay(state: &mut AppState) {
     let snap = state.collector.sample();
+    state.history.push(&snap);
     state.needs_admin_for_cpu_temp = snap.cpu_temp_needs_admin && snap.cpu_temp_c.is_none();
     state.tray.update_tooltip(&snap);
 
@@ -187,6 +272,11 @@ fn update_overlay(state: &mut AppState) {
     unsafe {
         sync_overlay_windows(state, targets.len());
     }
+    let sys_info = if state.config.show_info_card {
+        Some(sample_system_info())
+    } else {
+        None
+    };
     for (ov, mon) in state.overlays.iter_mut().zip(targets.iter()) {
         if let Some(rect) = state.renderer.render_to_monitor(
             ov.hwnd,
@@ -196,6 +286,17 @@ fn update_overlay(state: &mut AppState) {
             ov.hidden_by_hover,
         ) {
             ov.rect = rect;
+            if (state.config.show_graph || state.config.show_info_card) && !ov.graph_hwnd.is_null()
+            {
+                state.renderer.render_graph_to_monitor(
+                    ov.graph_hwnd,
+                    mon,
+                    rect,
+                    &state.history,
+                    sys_info.as_ref(),
+                    &state.config,
+                );
+            }
         }
     }
     update_hover_state(state);
@@ -207,6 +308,29 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn graph_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+        let keep_bottom = APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| !s.config.graph_always_on_top))
+                .unwrap_or(false)
+        });
+        if keep_bottom {
+            let wp = &mut *(lparam as *mut WINDOWPOS);
+            if (wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -255,18 +379,30 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     cell.try_borrow_mut().ok().and_then(|mut g| {
                         g.as_mut().map(|s| {
                             s.cached_monitors = enumerate_monitors();
+                            let rgb_supported = s.rgb.is_supported();
+                            let rgb_hint = s.rgb.status_hint();
                             (
                                 s.ctrl_hwnd,
                                 s.config.clone(),
                                 s.cached_monitors.clone(),
                                 s.needs_admin_for_cpu_temp,
+                                rgb_supported,
+                                rgb_hint,
                             )
                         })
                     })
                 });
-                if let Some((h, cfg, mons, needs_admin)) = menu_ctx {
+                if let Some((h, cfg, mons, needs_admin, rgb_supported, rgb_hint)) = menu_ctx {
                     let auto_on = autostart::is_enabled();
-                    show_tray_context_menu(h, &cfg, &mons, needs_admin, auto_on);
+                    show_tray_context_menu(
+                        h,
+                        &cfg,
+                        &mons,
+                        needs_admin,
+                        auto_on,
+                        rgb_supported,
+                        rgb_hint.as_deref(),
+                    );
                 }
             } else if event == WM_LBUTTONDBLCLK {
                 APP.with(|cell| {
@@ -304,6 +440,71 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             }
                             CMD_TOGGLE_DISK => {
                                 state.config.show_disk = !state.config.show_disk;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_TOGGLE_GRAPH => {
+                                state.config.show_graph = !state.config.show_graph;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_TOGGLE_GRAPH_TOPMOST => {
+                                state.config.graph_always_on_top =
+                                    !state.config.graph_always_on_top;
+                                state.config.save();
+                                let top = state.config.graph_always_on_top;
+                                for ov in &state.overlays {
+                                    apply_graph_zorder(ov.graph_hwnd, top);
+                                }
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_CPU => {
+                                state.config.graph_cpu = !state.config.graph_cpu;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_RAM => {
+                                state.config.graph_ram = !state.config.graph_ram;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_GPU => {
+                                state.config.graph_gpu = !state.config.graph_gpu;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_VRAM => {
+                                state.config.graph_vram = !state.config.graph_vram;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_SEPARATE => {
+                                state.config.graph_separate = !state.config.graph_separate;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_NET_IN => {
+                                state.config.graph_net_in = !state.config.graph_net_in;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_NET_OUT => {
+                                state.config.graph_net_out = !state.config.graph_net_out;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_DISK_READ => {
+                                state.config.graph_disk_read = !state.config.graph_disk_read;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_GRAPH_DISK_WRITE => {
+                                state.config.graph_disk_write = !state.config.graph_disk_write;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_TOGGLE_INFO_CARD => {
+                                state.config.show_info_card = !state.config.show_info_card;
                                 state.config.save();
                                 update_overlay(state);
                             }
@@ -390,6 +591,45 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 state.config.save();
                                 KillTimer(state.ctrl_hwnd, TIMER_UPDATE);
                                 SetTimer(state.ctrl_hwnd, TIMER_UPDATE, ms, null());
+                            }
+                            CMD_RGB_OFF | CMD_RGB_RED | CMD_RGB_GREEN | CMD_RGB_BLUE => {
+                                if state.rgb.is_supported() {
+                                    let preset = match cmd {
+                                        CMD_RGB_RED => RgbPreset::Red,
+                                        CMD_RGB_GREEN => RgbPreset::Green,
+                                        CMD_RGB_BLUE => RgbPreset::Blue,
+                                        _ => RgbPreset::Off,
+                                    };
+                                    state.config.rgb_preset = Some(preset);
+                                    state.config.save();
+                                    state.rgb.apply_async(preset, state.config.rgb_brightness);
+                                }
+                            }
+                            CMD_RGB_BRIGHT_20 | CMD_RGB_BRIGHT_50 | CMD_RGB_BRIGHT_100 => {
+                                if state.rgb.is_supported() {
+                                    let pct = match cmd {
+                                        CMD_RGB_BRIGHT_20 => 20,
+                                        CMD_RGB_BRIGHT_50 => 50,
+                                        _ => 100,
+                                    };
+                                    state.config.rgb_brightness = pct;
+                                    state.config.save();
+                                    if let Some(preset) = state.config.rgb_preset {
+                                        state.rgb.apply_async(preset, pct);
+                                    }
+                                }
+                            }
+                            CMD_RGB_REAPPLY => {
+                                if state.rgb.is_supported() {
+                                    if let Some(preset) = state.config.rgb_preset {
+                                        state.rgb.apply_async(preset, state.config.rgb_brightness);
+                                    }
+                                }
+                            }
+                            CMD_RGB_COPY_STATUS => {
+                                if let Some(status) = state.rgb.status_hint() {
+                                    copy_to_clipboard(state.ctrl_hwnd, &status);
+                                }
                             }
                             CMD_RESTART_ADMIN => {
                                 if let Ok(exe) = std::env::current_exe() {
@@ -508,7 +748,26 @@ fn main() {
             hIconSm: null_mut(),
         };
 
-        if RegisterClassExW(&wc_ctrl) == 0 || RegisterClassExW(&wc_ov) == 0 {
+        let graph_class = to_wide(GRAPH_CLASS_NAME);
+        let wc_graph = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as UINT,
+            style: 0,
+            lpfnWndProc: Some(graph_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: graph_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+
+        if RegisterClassExW(&wc_ctrl) == 0
+            || RegisterClassExW(&wc_ov) == 0
+            || RegisterClassExW(&wc_graph) == 0
+        {
             if !mutex.is_null() {
                 CloseHandle(mutex);
             }
@@ -559,6 +818,8 @@ fn main() {
             taskbar_icons::enforce_always_show_all();
         }
         let collector = TelemetryCollector::new();
+        let history = TelemetryHistory::new();
+        let rgb = RgbController::new();
         let tray = TrayIcon::new(ctrl_hwnd);
         let refresh_ms = config.refresh_ms;
 
@@ -571,7 +832,9 @@ fn main() {
                 mutex,
                 config,
                 collector,
+                history,
                 renderer,
+                rgb,
                 tray,
                 wm_taskbar_created,
                 needs_admin_for_cpu_temp: false,

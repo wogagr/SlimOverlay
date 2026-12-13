@@ -23,7 +23,160 @@ pub struct TelemetrySnapshot {
     pub gpu_source: &'static str,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
     pub disk_total_bps: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemInfoSnapshot {
+    pub ip_addr: String,
+    pub tcp_established: u32,
+    pub tcp_total: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub commit_used_gb: f32,
+    pub commit_limit_gb: f32,
+    pub time_str: String,
+    pub date_str: String,
+    pub uptime_secs: u64,
+    pub c_free_gb: Option<f32>,
+    pub c_total_gb: Option<f32>,
+}
+
+pub fn sample_system_info() -> SystemInfoSnapshot {
+    let mut info = SystemInfoSnapshot {
+        ip_addr: read_primary_ipv4().unwrap_or_else(|| "--".to_string()),
+        ..Default::default()
+    };
+
+    let (est, tot) = read_tcp_counts();
+    info.tcp_established = est;
+    info.tcp_total = tot;
+
+    unsafe {
+        let mut perf: PERFORMANCE_INFORMATION = zeroed();
+        perf.cb = size_of::<PERFORMANCE_INFORMATION>() as DWORD;
+        if K32GetPerformanceInfo(&mut perf, perf.cb) != 0 {
+            info.process_count = perf.ProcessCount;
+            info.thread_count = perf.ThreadCount;
+            info.handle_count = perf.HandleCount;
+            let page = perf.PageSize as f64;
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            info.commit_used_gb = ((perf.CommitTotal as f64) * page / gb) as f32;
+            info.commit_limit_gb = ((perf.CommitLimit as f64) * page / gb) as f32;
+        }
+
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        let dow = match st.wDayOfWeek {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            6 => "Sat",
+            _ => "",
+        };
+        let mon = match st.wMonth {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            12 => "Dec",
+            _ => "",
+        };
+        info.time_str = format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
+        info.date_str = format!("{} {:02} {}", dow, st.wDay, mon);
+
+        info.uptime_secs = GetTickCount64() / 1000;
+
+        let root = to_wide("C:\\");
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) != 0 && total > 0 {
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            info.c_free_gb = Some((avail as f64 / gb) as f32);
+            info.c_total_gb = Some((total as f64 / gb) as f32);
+        }
+    }
+
+    info
+}
+
+fn read_primary_ipv4() -> Option<String> {
+    unsafe {
+        let mut size: ULONG = 0;
+        let _ = GetIpAddrTable(null_mut(), &mut size, 0);
+        if size < 4 || size > 1_048_576 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetIpAddrTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0) != 0 {
+            return None;
+        }
+        let count = *(buf.as_ptr() as *const DWORD) as usize;
+        let rows_ptr = buf.as_ptr().add(4) as *const MIB_IPADDRROW;
+        let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_IPADDRROW>();
+        let mut fallback: Option<String> = None;
+
+        for i in 0..count.min(max_rows) {
+            let row = *rows_ptr.add(i);
+            let b = row.dwAddr.to_le_bytes();
+            if b[0] == 0 || b[0] == 127 {
+                continue; // skip 0.0.0.0 and 127.x.x.x loopback
+            }
+            if b[0] == 169 && b[1] == 254 {
+                continue; // skip link-local APIPA
+            }
+            let ip = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+            // Prefer standard LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+            if b[0] == 192 && b[1] == 168
+                || b[0] == 10
+                || (b[0] == 172 && (16..=31).contains(&b[1]))
+            {
+                return Some(ip);
+            }
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+        }
+        fallback
+    }
+}
+
+fn read_tcp_counts() -> (u32, u32) {
+    unsafe {
+        let mut size: ULONG = 0;
+        let _ = GetTcpTable(null_mut(), &mut size, 0);
+        if size < 4 || size > 4_194_304 {
+            return (0, 0);
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0) != 0 {
+            return (0, 0);
+        }
+        let count = *(buf.as_ptr() as *const DWORD) as usize;
+        let rows_ptr = buf.as_ptr().add(4) as *const MIB_TCPROW;
+        let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_TCPROW>();
+        let mut est = 0u32;
+        let actual = count.min(max_rows);
+        for i in 0..actual {
+            let row = *rows_ptr.add(i);
+            if row.dwState == MIB_TCP_STATE_ESTAB {
+                est += 1;
+            }
+        }
+        (est, actual as u32)
+    }
 }
 
 // ============================================================================
@@ -218,6 +371,8 @@ struct PdhBackend {
     net_rx: PDH_HCOUNTER,
     net_tx: PDH_HCOUNTER,
     disk_bytes: PDH_HCOUNTER,
+    disk_read: PDH_HCOUNTER,
+    disk_write: PDH_HCOUNTER,
     primed: bool,
 }
 
@@ -243,6 +398,8 @@ impl PdhBackend {
         let net_rx = add("\\Network Interface(*)\\Bytes Received/sec");
         let net_tx = add("\\Network Interface(*)\\Bytes Sent/sec");
         let disk_bytes = add("\\PhysicalDisk(_Total)\\Disk Bytes/sec");
+        let disk_read = add("\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+        let disk_write = add("\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
 
         let (gpu_util, gpu_vram) = if need_gpu {
             (
@@ -276,6 +433,8 @@ impl PdhBackend {
             net_rx,
             net_tx,
             disk_bytes,
+            disk_read,
+            disk_write,
             primed: false,
         })
     }
@@ -431,13 +590,24 @@ impl PdhBackend {
     }
 
     fn read_disk_bps(&self) -> f64 {
-        if !self.primed || self.disk_bytes.is_null() {
+        self.read_scalar_counter(self.disk_bytes)
+    }
+
+    fn read_disk_rw_bps(&self) -> (f64, f64) {
+        (
+            self.read_scalar_counter(self.disk_read),
+            self.read_scalar_counter(self.disk_write),
+        )
+    }
+
+    fn read_scalar_counter(&self, counter: PDH_HCOUNTER) -> f64 {
+        if !self.primed || counter.is_null() {
             return 0.0;
         }
         unsafe {
             let mut val: PDH_FMT_COUNTERVALUE = zeroed();
             let status =
-                PdhGetFormattedCounterValue(self.disk_bytes, PDH_FMT_DOUBLE, null_mut(), &mut val);
+                PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val);
             if status == 0 && val.CStatus == 0 {
                 val.Value.doubleValue.max(0.0)
             } else {
@@ -789,19 +959,22 @@ impl NetTracker {
 }
 
 struct DiskIoTracker {
-    prev_total: u64,
+    prev_read: u64,
+    prev_write: u64,
     last_time: Instant,
 }
 
 impl DiskIoTracker {
     fn new() -> Self {
+        let (r, w) = Self::read_io_bytes().unwrap_or((0, 0));
         Self {
-            prev_total: Self::read_total_io_bytes().unwrap_or(0),
+            prev_read: r,
+            prev_write: w,
             last_time: Instant::now(),
         }
     }
 
-    fn read_total_io_bytes() -> Option<u64> {
+    fn read_io_bytes() -> Option<(u64, u64)> {
         unsafe {
             // SystemPerformanceInformation = 2
             // Offset 8: IoReadTransferCount (i64), Offset 16: IoWriteTransferCount (i64)
@@ -814,28 +987,28 @@ impl DiskIoTracker {
                 &mut ret_len,
             );
             if status >= 0 && ret_len >= 24 {
-                let read_bytes = buf[1];
-                let write_bytes = buf[2];
-                Some(read_bytes.saturating_add(write_bytes))
+                Some((buf[1], buf[2]))
             } else {
                 None
             }
         }
     }
 
-    fn sample_bps(&mut self) -> f64 {
+    fn sample_rw_bps(&mut self) -> (f64, f64) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_time).as_secs_f64();
-        let Some(cur) = Self::read_total_io_bytes() else {
-            return 0.0;
+        let Some((cur_r, cur_w)) = Self::read_io_bytes() else {
+            return (0.0, 0.0);
         };
         if dt > 0.05 {
-            let delta = cur.saturating_sub(self.prev_total);
-            self.prev_total = cur;
+            let dr = cur_r.saturating_sub(self.prev_read);
+            let dw = cur_w.saturating_sub(self.prev_write);
+            self.prev_read = cur_r;
+            self.prev_write = cur_w;
             self.last_time = now;
-            delta as f64 / dt
+            (dr as f64 / dt, dw as f64 / dt)
         } else {
-            0.0
+            (0.0, 0.0)
         }
     }
 }
@@ -962,8 +1135,23 @@ impl TelemetryCollector {
         }
 
         let pdh_disk = self.pdh.as_ref().map_or(0.0, |p| p.read_disk_bps());
-        let nt_disk = self.disk.sample_bps();
-        snap.disk_total_bps = if pdh_disk > 0.0 { pdh_disk } else { nt_disk };
+        let (pdh_r, pdh_w) = self
+            .pdh
+            .as_ref()
+            .map_or((0.0, 0.0), |p| p.read_disk_rw_bps());
+        let (nt_r, nt_w) = self.disk.sample_rw_bps();
+        if pdh_r > 0.0 || pdh_w > 0.0 {
+            snap.disk_read_bps = pdh_r;
+            snap.disk_write_bps = pdh_w;
+        } else {
+            snap.disk_read_bps = nt_r;
+            snap.disk_write_bps = nt_w;
+        }
+        snap.disk_total_bps = if pdh_disk > 0.0 {
+            pdh_disk
+        } else {
+            snap.disk_read_bps + snap.disk_write_bps
+        };
 
         snap
     }
