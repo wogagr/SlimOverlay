@@ -46,10 +46,13 @@ pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
 
 // Window messages
 pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_WINDOWPOSCHANGING: UINT = 0x0046;
 pub const WM_DISPLAYCHANGE: UINT = 0x007E;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
+pub const WM_LBUTTONUP: UINT = 0x0202;
+pub const WM_DEVICECHANGE: UINT = 0x0219;
 pub const WM_DPICHANGED: UINT = 0x02E0;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_RBUTTONUP: UINT = 0x0205;
@@ -58,7 +61,16 @@ pub const WM_CONTEXTMENU: UINT = 0x007B;
 
 // ShowWindow
 pub const SW_HIDE: INT = 0;
+pub const SW_SHOWNORMAL: INT = 1;
 pub const SW_SHOWNOACTIVATE: INT = 4;
+
+// Cursors
+pub const IDC_HAND: usize = 32649;
+
+// GetDriveTypeW
+pub const DRIVE_REMOVABLE: UINT = 2;
+pub const DRIVE_FIXED: UINT = 3;
+pub const DRIVE_REMOTE: UINT = 4;
 
 // SetWindowPos
 pub const HWND_TOP: HWND = 0isize as HWND;
@@ -577,6 +589,32 @@ extern "system" {
     pub fn GdipClosePathFigure(path: *mut GpPath) -> GpStatus;
     pub fn GdipFillPath(graphics: *mut GpGraphics, brush: *mut GpBrush, path: *mut GpPath) -> GpStatus;
     pub fn GdipDrawPath(graphics: *mut GpGraphics, pen: *mut GpPen, path: *mut GpPath) -> GpStatus;
+    pub fn GdipFillEllipse(
+        graphics: *mut GpGraphics,
+        brush: *mut GpBrush,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> GpStatus;
+    pub fn GdipDrawEllipse(
+        graphics: *mut GpGraphics,
+        pen: *mut GpPen,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> GpStatus;
+    pub fn GdipFillPie(
+        graphics: *mut GpGraphics,
+        brush: *mut GpBrush,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        startAngle: f32,
+        sweepAngle: f32,
+    ) -> GpStatus;
     pub fn GdipCreateFontFamilyFromName(
         name: *const u16,
         fontCollection: *const c_void,
@@ -750,8 +788,16 @@ extern "system" {
     pub fn GetTcpTable(pTcpTable: *mut c_void, pdwSize: *mut ULONG, bOrder: BOOL) -> DWORD;
 }
 
+#[link(name = "user32")]
+extern "system" {
+    pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn GetLogicalDrives() -> DWORD;
+    pub fn GetDriveTypeW(lpRootPathName: *const u16) -> UINT;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     pub fn GetTickCount64() -> u64;
     pub fn GetDiskFreeSpaceExW(

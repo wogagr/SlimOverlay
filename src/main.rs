@@ -14,10 +14,12 @@ mod win32;
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use config::{AppConfig, MonitorSelection};
-use metrics::{sample_system_info, TelemetryCollector};
+use config::{AppConfig, GpuSelection, MonitorSelection, PowerDisplayMode};
+use metrics::{sample_mounted_drives, sample_system_info, DriveInfo, TelemetryCollector};
 use monitors::{active_monitors, enumerate_monitors, toggle_monitor, DisplayMonitor};
 use render::{OverlayRenderer, TelemetryHistory};
 use rgb::{RgbController, RgbPreset};
@@ -26,15 +28,19 @@ use win32::*;
 
 const TIMER_UPDATE: usize = 1;
 const TIMER_HOVER: usize = 2;
+const WM_DRIVES_READY: UINT = WM_APP + 2;
 const HOVER_POLL_MS: u32 = 60;
 const HOVER_PAD_PX: i32 = 4;
 const OVERLAY_CLASS_NAME: &str = "SlimOverlay2BarClass";
 const GRAPH_CLASS_NAME: &str = "SlimOverlay2GraphClass";
+const DRIVES_CLASS_NAME: &str = "SlimOverlay2DrivesClass";
 const CTRL_CLASS_NAME: &str = "SlimOverlay2CtrlClass";
 
 struct OverlayInstance {
     hwnd: HWND,
     graph_hwnd: HWND,
+    drives_hwnd: HWND,
+    drive_hitboxes: Vec<(RECT, String)>,
     rect: RECT,
     hidden_by_hover: bool,
 }
@@ -44,6 +50,10 @@ struct AppState {
     ctrl_hwnd: HWND,
     overlays: Vec<OverlayInstance>,
     cached_monitors: Vec<DisplayMonitor>,
+    cached_gpu_names: Vec<String>,
+    cached_drives: Arc<Mutex<Vec<DriveInfo>>>,
+    drives_polling: Arc<AtomicBool>,
+    last_drives_poll: Instant,
     mutex: HANDLE,
     config: AppConfig,
     collector: TelemetryCollector,
@@ -60,6 +70,9 @@ impl Drop for AppState {
     fn drop(&mut self) {
         unsafe {
             for ov in &self.overlays {
+                if !ov.drives_hwnd.is_null() {
+                    DestroyWindow(ov.drives_hwnd);
+                }
                 if !ov.graph_hwnd.is_null() {
                     DestroyWindow(ov.graph_hwnd);
                 }
@@ -123,6 +136,28 @@ unsafe fn create_graph_window(hinstance: HINSTANCE, always_on_top: bool) -> HWND
     )
 }
 
+unsafe fn create_drives_window(hinstance: HINSTANCE, always_on_top: bool) -> HWND {
+    // Clickable (no WS_EX_TRANSPARENT) so clicking a drive pie chart opens it in Explorer
+    let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if always_on_top {
+        ex_style |= WS_EX_TOPMOST;
+    }
+    CreateWindowExW(
+        ex_style,
+        to_wide(DRIVES_CLASS_NAME).as_ptr(),
+        to_wide("Slim Overlay 2 Drives").as_ptr(),
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        hinstance,
+        null(),
+    )
+}
+
 unsafe fn apply_graph_zorder(hwnd: HWND, always_on_top: bool) {
     if hwnd.is_null() {
         return;
@@ -163,6 +198,9 @@ unsafe fn apply_graph_zorder(hwnd: HWND, always_on_top: bool) {
 unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
     while state.overlays.len() > target_count {
         if let Some(ov) = state.overlays.pop() {
+            if !ov.drives_hwnd.is_null() {
+                DestroyWindow(ov.drives_hwnd);
+            }
             if !ov.graph_hwnd.is_null() {
                 DestroyWindow(ov.graph_hwnd);
             }
@@ -177,12 +215,15 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
         state.overlays.push(OverlayInstance {
             hwnd: h,
             graph_hwnd: null_mut(),
+            drives_hwnd: null_mut(),
+            drive_hitboxes: Vec::new(),
             rect: RECT::default(),
             hidden_by_hover: false,
         });
     }
 
     let want_panel = state.config.visible && (state.config.show_graph || state.config.show_info_card);
+    let want_drives = state.config.visible && state.config.show_drives_bar;
     for ov in &mut state.overlays {
         if want_panel {
             if ov.graph_hwnd.is_null() {
@@ -192,6 +233,17 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
         } else if !ov.graph_hwnd.is_null() {
             DestroyWindow(ov.graph_hwnd);
             ov.graph_hwnd = null_mut();
+        }
+
+        if want_drives {
+            if ov.drives_hwnd.is_null() {
+                ov.drives_hwnd =
+                    create_drives_window(state.hinstance, state.config.graph_always_on_top);
+            }
+        } else if !ov.drives_hwnd.is_null() {
+            DestroyWindow(ov.drives_hwnd);
+            ov.drives_hwnd = null_mut();
+            ov.drive_hitboxes.clear();
         }
     }
 }
@@ -247,9 +299,45 @@ fn update_hover_state(state: &mut AppState) {
     }
 }
 
+fn trigger_drives_poll_async(state: &mut AppState) {
+    if state
+        .drives_polling
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    state.last_drives_poll = Instant::now();
+    let cache = Arc::clone(&state.cached_drives);
+    let flag = Arc::clone(&state.drives_polling);
+    let ctrl_hwnd_raw = state.ctrl_hwnd as usize;
+    std::thread::spawn(move || {
+        // Phase 1: fast local/removable drives first (<1ms) so the bar appears immediately
+        let local = sample_mounted_drives(false);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.is_empty() {
+                *guard = local;
+                unsafe {
+                    PostMessageW(ctrl_hwnd_raw as HWND, WM_DRIVES_READY, 0, 0);
+                }
+            }
+        }
+        // Phase 2: full list including mapped network drives (may take longer if offline)
+        let all = sample_mounted_drives(true);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = all;
+        }
+        flag.store(false, Ordering::SeqCst);
+        unsafe {
+            PostMessageW(ctrl_hwnd_raw as HWND, WM_DRIVES_READY, 0, 0);
+        }
+    });
+}
+
 fn update_overlay(state: &mut AppState) {
     let snap = state.collector.sample();
     state.history.push(&snap);
+    state.cached_gpu_names = snap.gpus.iter().map(|g| g.name.clone()).collect();
     state.needs_admin_for_cpu_temp = snap.cpu_temp_needs_admin && snap.cpu_temp_c.is_none();
     state.tray.update_tooltip(&snap);
 
@@ -277,6 +365,25 @@ fn update_overlay(state: &mut AppState) {
     } else {
         None
     };
+    if state.config.show_drives_bar
+        && (state
+            .cached_drives
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or(true)
+            || state.last_drives_poll.elapsed() >= Duration::from_secs(5))
+    {
+        trigger_drives_poll_async(state);
+    }
+    let drives_snapshot = if state.config.show_drives_bar {
+        state
+            .cached_drives
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for (ov, mon) in state.overlays.iter_mut().zip(targets.iter()) {
         if let Some(rect) = state.renderer.render_to_monitor(
             ov.hwnd,
@@ -286,14 +393,26 @@ fn update_overlay(state: &mut AppState) {
             ov.hidden_by_hover,
         ) {
             ov.rect = rect;
+            let mut anchor_rect = rect;
             if (state.config.show_graph || state.config.show_info_card) && !ov.graph_hwnd.is_null()
             {
-                state.renderer.render_graph_to_monitor(
+                if let Some(grect) = state.renderer.render_graph_to_monitor(
                     ov.graph_hwnd,
                     mon,
                     rect,
                     &state.history,
                     sys_info.as_ref(),
+                    &state.config,
+                ) {
+                    anchor_rect = grect;
+                }
+            }
+            if state.config.show_drives_bar && !ov.drives_hwnd.is_null() {
+                ov.drive_hitboxes = state.renderer.render_drives_to_monitor(
+                    ov.drives_hwnd,
+                    mon,
+                    anchor_rect,
+                    &drives_snapshot,
                     &state.config,
                 );
             }
@@ -334,6 +453,75 @@ unsafe extern "system" fn graph_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn drives_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_WINDOWPOSCHANGING if lparam != 0 => {
+            let keep_bottom = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| !s.config.graph_always_on_top))
+                    .unwrap_or(false)
+            });
+            if keep_bottom {
+                let wp = &mut *(lparam as *mut WINDOWPOS);
+                if (wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
+                    wp.hwndInsertAfter = HWND_BOTTOM;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETCURSOR => {
+            let hand = LoadCursorW(null_mut(), IDC_HAND as *const u16);
+            if !hand.is_null() {
+                SetCursor(hand);
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let target_root = APP.with(|cell| {
+                cell.try_borrow().ok().and_then(|g| {
+                    g.as_ref().and_then(|s| {
+                        s.overlays
+                            .iter()
+                            .find(|ov| ov.drives_hwnd == hwnd)
+                            .and_then(|ov| {
+                                ov.drive_hitboxes.iter().find_map(|(r, root)| {
+                                    if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
+                                        Some(root.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                    })
+                })
+            });
+            if let Some(root) = target_root {
+                let verb = to_wide("open");
+                let path = to_wide(&root);
+                ShellExecuteW(
+                    null_mut(),
+                    verb.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn ctrl_wnd_proc(
     hwnd: HWND,
     msg: UINT,
@@ -371,6 +559,30 @@ unsafe extern "system" fn ctrl_wnd_proc(
             });
             0
         }
+        WM_DEVICECHANGE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if state.config.show_drives_bar {
+                            trigger_drives_poll_async(state);
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_DRIVES_READY => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if state.config.show_drives_bar {
+                            update_overlay(state);
+                        }
+                    }
+                }
+            });
+            0
+        }
         WM_TRAY_ICON => {
             let event = (lparam & 0xFFFF) as UINT;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
@@ -385,6 +597,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 s.ctrl_hwnd,
                                 s.config.clone(),
                                 s.cached_monitors.clone(),
+                                s.cached_gpu_names.clone(),
                                 s.needs_admin_for_cpu_temp,
                                 rgb_supported,
                                 rgb_hint,
@@ -392,12 +605,15 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         })
                     })
                 });
-                if let Some((h, cfg, mons, needs_admin, rgb_supported, rgb_hint)) = menu_ctx {
+                if let Some((h, cfg, mons, gpu_names, needs_admin, rgb_supported, rgb_hint)) =
+                    menu_ctx
+                {
                     let auto_on = autostart::is_enabled();
                     show_tray_context_menu(
                         h,
                         &cfg,
                         &mons,
+                        &gpu_names,
                         needs_admin,
                         auto_on,
                         rgb_supported,
@@ -443,6 +659,15 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 state.config.save();
                                 update_overlay(state);
                             }
+                            CMD_POWER_OFF | CMD_POWER_TOTAL | CMD_POWER_FULL => {
+                                state.config.power_mode = match cmd {
+                                    CMD_POWER_OFF => PowerDisplayMode::Off,
+                                    CMD_POWER_TOTAL => PowerDisplayMode::TotalOnly,
+                                    _ => PowerDisplayMode::Full,
+                                };
+                                state.config.save();
+                                update_overlay(state);
+                            }
                             CMD_TOGGLE_GRAPH => {
                                 state.config.show_graph = !state.config.show_graph;
                                 state.config.save();
@@ -455,6 +680,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 let top = state.config.graph_always_on_top;
                                 for ov in &state.overlays {
                                     apply_graph_zorder(ov.graph_hwnd, top);
+                                    apply_graph_zorder(ov.drives_hwnd, top);
                                 }
                                 update_overlay(state);
                             }
@@ -505,6 +731,25 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             }
                             CMD_TOGGLE_INFO_CARD => {
                                 state.config.show_info_card = !state.config.show_info_card;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_TOGGLE_DRIVES_BAR => {
+                                state.config.show_drives_bar = !state.config.show_drives_bar;
+                                state.config.save();
+                                if state.config.show_drives_bar {
+                                    trigger_drives_poll_async(state);
+                                }
+                                update_overlay(state);
+                            }
+                            CMD_GPU_ALL => {
+                                state.config.gpu_selection = GpuSelection::All;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            c if (CMD_GPU_SINGLE_BASE..=CMD_GPU_SINGLE_MAX).contains(&c) => {
+                                let idx = c - CMD_GPU_SINGLE_BASE;
+                                state.config.gpu_selection = GpuSelection::Single(idx);
                                 state.config.save();
                                 update_overlay(state);
                             }
@@ -764,9 +1009,26 @@ fn main() {
             hIconSm: null_mut(),
         };
 
+        let drives_class = to_wide(DRIVES_CLASS_NAME);
+        let wc_drives = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as UINT,
+            style: 0,
+            lpfnWndProc: Some(drives_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: drives_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+
         if RegisterClassExW(&wc_ctrl) == 0
             || RegisterClassExW(&wc_ov) == 0
             || RegisterClassExW(&wc_graph) == 0
+            || RegisterClassExW(&wc_drives) == 0
         {
             if !mutex.is_null() {
                 CloseHandle(mutex);
@@ -829,6 +1091,10 @@ fn main() {
                 ctrl_hwnd,
                 overlays: Vec::new(),
                 cached_monitors: Vec::new(),
+                cached_gpu_names: Vec::new(),
+                cached_drives: Arc::new(Mutex::new(Vec::new())),
+                drives_polling: Arc::new(AtomicBool::new(false)),
+                last_drives_poll: Instant::now() - Duration::from_secs(10),
                 mutex,
                 config,
                 collector,

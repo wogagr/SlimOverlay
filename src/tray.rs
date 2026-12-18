@@ -1,7 +1,7 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::null;
 
-use crate::config::{AppConfig, MonitorSelection};
+use crate::config::{AppConfig, GpuSelection, MonitorSelection, PowerDisplayMode};
 use crate::metrics::TelemetrySnapshot;
 use crate::monitors::{is_monitor_active, DisplayMonitor};
 use crate::rgb::RgbPreset;
@@ -16,6 +16,9 @@ pub const CMD_TOGGLE_COMPACT: usize = 2002;
 pub const CMD_TOGGLE_MEM_BARS: usize = 2003;
 pub const CMD_TOGGLE_NET: usize = 2004;
 pub const CMD_TOGGLE_DISK: usize = 2005;
+pub const CMD_POWER_OFF: usize = 2019;
+pub const CMD_POWER_TOTAL: usize = 2023;
+pub const CMD_POWER_FULL: usize = 2024;
 pub const CMD_TOGGLE_AUTOSTART: usize = 2006;
 pub const CMD_TOGGLE_HIDE_ON_HOVER: usize = 2007;
 pub const CMD_TOGGLE_TASKBAR_ICONS: usize = 2008;
@@ -31,6 +34,10 @@ pub const CMD_GRAPH_NET_OUT: usize = 2081;
 pub const CMD_GRAPH_DISK_READ: usize = 2082;
 pub const CMD_GRAPH_DISK_WRITE: usize = 2083;
 pub const CMD_TOGGLE_INFO_CARD: usize = 2084;
+pub const CMD_TOGGLE_DRIVES_BAR: usize = 2085;
+pub const CMD_GPU_ALL: usize = 2086;
+pub const CMD_GPU_SINGLE_BASE: usize = 2100;
+pub const CMD_GPU_SINGLE_MAX: usize = 2107;
 pub const CMD_OFFSET_DEFAULT: usize = 2010;
 pub const CMD_OFFSET_WIDE: usize = 2011;
 pub const CMD_OFFSET_EDGE: usize = 2012;
@@ -114,22 +121,37 @@ impl TrayIcon {
         let cpu_t = snap
             .cpu_temp_c
             .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
-        let gpu_u = snap
-            .gpu_usage_pct
-            .map_or_else(|| "--".to_string(), |p| format!("{:.0}%", p));
-        let gpu_t = snap
-            .gpu_temp_c
-            .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
+        let gpu_line = if snap.gpus.len() > 1 {
+            snap.gpus
+                .iter()
+                .map(|g| {
+                    let u = g
+                        .usage_pct
+                        .map_or_else(|| "--".to_string(), |p| format!("{:.0}%", p));
+                    let t = g
+                        .temp_c
+                        .map_or_else(|| "--".to_string(), |c| format!("{:.0}°C", c));
+                    format!("G{} {} {}", g.index, u, t)
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        } else {
+            let gpu_u = snap
+                .gpu_usage_pct
+                .map_or_else(|| "--".to_string(), |p| format!("{:.0}%", p));
+            let gpu_t = snap
+                .gpu_temp_c
+                .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
+            format!("GPU {} ({}, {})", gpu_u, gpu_t, snap.gpu_source)
+        };
         self.last_tip = format!(
-            "Slim Overlay 2\nCPU {:.0}% ({}, {}) | RAM {:.1}/{:.0}G\nGPU {} ({}, {})",
+            "Slim Overlay 2\nCPU {:.0}% ({}, {}) | RAM {:.1}/{:.0}G\n{}",
             snap.cpu_usage_pct,
             cpu_t,
             snap.cpu_temp_source,
             snap.ram_used_gb,
             snap.ram_total_gb,
-            gpu_u,
-            gpu_t,
-            snap.gpu_source,
+            gpu_line,
         );
 
         if !self.added {
@@ -156,6 +178,7 @@ pub fn show_tray_context_menu(
     hwnd: HWND,
     cfg: &AppConfig,
     monitors: &[DisplayMonitor],
+    gpu_names: &[String],
     needs_admin_for_cpu_temp: bool,
     autostart_enabled: bool,
     rgb_supported: bool,
@@ -193,11 +216,38 @@ pub fn show_tray_context_menu(
         );
         add_item(menu, CMD_TOGGLE_NET, "Show Network", cfg.show_net);
         add_item(menu, CMD_TOGGLE_DISK, "Show Disk", cfg.show_disk);
+        let pwr_menu = CreatePopupMenu();
+        add_item(
+            pwr_menu,
+            CMD_POWER_OFF,
+            "Off",
+            cfg.power_mode == PowerDisplayMode::Off,
+        );
+        add_item(
+            pwr_menu,
+            CMD_POWER_TOTAL,
+            "Total Power Only",
+            cfg.power_mode == PowerDisplayMode::TotalOnly,
+        );
+        add_item(
+            pwr_menu,
+            CMD_POWER_FULL,
+            "CPU + GPU + Total",
+            cfg.power_mode == PowerDisplayMode::Full,
+        );
+        let pwr_label = to_wide("Power (W)");
+        AppendMenuW(menu, MF_POPUP, pwr_menu as usize, pwr_label.as_ptr());
         add_item(
             menu,
             CMD_TOGGLE_INFO_CARD,
             "Show System Info Card",
             cfg.show_info_card,
+        );
+        add_item(
+            menu,
+            CMD_TOGGLE_DRIVES_BAR,
+            "Show Drives Bar",
+            cfg.show_drives_bar,
         );
         add_item(
             menu,
@@ -265,6 +315,29 @@ pub fn show_tray_context_menu(
         }
         let mon_label = to_wide("Monitors");
         AppendMenuW(menu, MF_POPUP, mon_menu as usize, mon_label.as_ptr());
+
+        // GPUs submenu (shown when 2+ GPUs are detected)
+        if gpu_names.len() > 1 {
+            let gpu_menu = CreatePopupMenu();
+            add_item(
+                gpu_menu,
+                CMD_GPU_ALL,
+                "All GPUs",
+                cfg.gpu_selection == GpuSelection::All,
+            );
+            AppendMenuW(gpu_menu, MF_SEPARATOR, 0, null());
+            for (i, name) in gpu_names.iter().take(8).enumerate() {
+                let label = format!("GPU {}: {}", i, name);
+                add_item(
+                    gpu_menu,
+                    CMD_GPU_SINGLE_BASE + i,
+                    &label,
+                    cfg.gpu_selection == GpuSelection::Single(i),
+                );
+            }
+            let gpu_label = to_wide("GPUs");
+            AppendMenuW(menu, MF_POPUP, gpu_menu as usize, gpu_label.as_ptr());
+        }
 
         // Position submenu
         let pos_menu = CreatePopupMenu();

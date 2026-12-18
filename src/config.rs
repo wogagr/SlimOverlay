@@ -10,6 +10,38 @@ pub enum MonitorSelection {
     Custom(Vec<String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuSelection {
+    All,
+    Single(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerDisplayMode {
+    Off,
+    TotalOnly,
+    Full,
+}
+
+impl PowerDisplayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PowerDisplayMode::Off => "off",
+            PowerDisplayMode::TotalOnly => "total",
+            PowerDisplayMode::Full => "full",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "none" => Some(PowerDisplayMode::Off),
+            "total" | "total_only" => Some(PowerDisplayMode::TotalOnly),
+            "full" | "true" | "all" => Some(PowerDisplayMode::Full),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub visible: bool,
@@ -17,6 +49,7 @@ pub struct AppConfig {
     pub show_mem_bars: bool,
     pub show_net: bool,
     pub show_disk: bool,
+    pub power_mode: PowerDisplayMode,
     pub show_graph: bool,
     pub graph_always_on_top: bool,
     pub graph_separate: bool,
@@ -29,12 +62,14 @@ pub struct AppConfig {
     pub graph_disk_read: bool,
     pub graph_disk_write: bool,
     pub show_info_card: bool,
+    pub show_drives_bar: bool,
     pub hide_on_hover: bool,
     pub always_show_all_taskbar_icons: bool,
     pub opacity: u8,         // 0..=255 background alpha
     pub right_offset_px: i32, // logical pixels from right screen edge (default 152px clears Min/Max/Close)
     pub refresh_ms: u32,     // polling interval in milliseconds
     pub monitors: MonitorSelection,
+    pub gpu_selection: GpuSelection,
     pub rgb_preset: Option<RgbPreset>,
     pub rgb_brightness: u8, // 20, 50, or 100
 }
@@ -47,6 +82,7 @@ impl Default for AppConfig {
             show_mem_bars: true,
             show_net: true,
             show_disk: true,
+            power_mode: PowerDisplayMode::Full,
             show_graph: false,
             graph_always_on_top: false,
             graph_separate: false,
@@ -59,12 +95,14 @@ impl Default for AppConfig {
             graph_disk_read: false,
             graph_disk_write: false,
             show_info_card: false,
+            show_drives_bar: false,
             hide_on_hover: true,
             always_show_all_taskbar_icons: false,
             opacity: 215,
             right_offset_px: 152,
             refresh_ms: 1000,
             monitors: MonitorSelection::Primary,
+            gpu_selection: GpuSelection::All,
             rgb_preset: None,
             rgb_brightness: 100,
         }
@@ -118,6 +156,11 @@ impl AppConfig {
                     "show_disk" => {
                         if let Ok(b) = v.parse::<bool>() {
                             cfg.show_disk = b;
+                        }
+                    }
+                    "show_power" | "power_mode" => {
+                        if let Some(m) = PowerDisplayMode::from_str(v) {
+                            cfg.power_mode = m;
                         }
                     }
                     "show_graph" => {
@@ -180,6 +223,11 @@ impl AppConfig {
                             cfg.show_info_card = b;
                         }
                     }
+                    "show_drives_bar" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.show_drives_bar = b;
+                        }
+                    }
                     "hide_on_hover" => {
                         if let Ok(b) = v.parse::<bool>() {
                             cfg.hide_on_hover = b;
@@ -226,6 +274,13 @@ impl AppConfig {
                     "rgb_preset" => {
                         cfg.rgb_preset = RgbPreset::from_str(v);
                     }
+                    "gpu" => {
+                        if v.eq_ignore_ascii_case("all") {
+                            cfg.gpu_selection = GpuSelection::All;
+                        } else if let Ok(idx) = v.parse::<usize>() {
+                            cfg.gpu_selection = GpuSelection::Single(idx);
+                        }
+                    }
                     "rgb_brightness" => {
                         if let Ok(b) = v.parse::<u8>() {
                             cfg.rgb_brightness = b.clamp(1, 100);
@@ -248,9 +303,13 @@ impl AppConfig {
             MonitorSelection::Custom(list) => list.join(","),
         };
         let rgb_str = self.rgb_preset.map_or("none", RgbPreset::as_str);
+        let gpu_str = match self.gpu_selection {
+            GpuSelection::All => "all".to_string(),
+            GpuSelection::Single(idx) => idx.to_string(),
+        };
         let content = format!(
-            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\nrgb_preset={}\nrgb_brightness={}\n",
-            self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.right_offset_px, self.refresh_ms, mon_str, rgb_str, self.rgb_brightness
+            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\npower_mode={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nshow_drives_bar={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\ngpu={}\nrgb_preset={}\nrgb_brightness={}\n",
+            self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.power_mode.as_str(), self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.show_drives_bar, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.right_offset_px, self.refresh_ms, mon_str, gpu_str, rgb_str, self.rgb_brightness
         );
         let _ = fs::write(path, content);
     }

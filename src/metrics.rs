@@ -8,9 +8,21 @@ use crate::pawnio::{PawnIoCpuTemp, PawnIoInitError};
 use crate::win32::*;
 
 #[derive(Debug, Clone, Default)]
+pub struct GpuSnapshot {
+    pub index: usize,
+    pub name: String,
+    pub usage_pct: Option<f32>,
+    pub vram_used_gb: Option<f32>,
+    pub vram_total_gb: Option<f32>,
+    pub temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TelemetrySnapshot {
     pub cpu_usage_pct: f32,
     pub cpu_temp_c: Option<f32>,
+    pub cpu_power_w: Option<f32>,
     pub cpu_temp_source: &'static str,
     pub cpu_temp_needs_admin: bool,
     pub ram_used_gb: f32,
@@ -20,12 +32,65 @@ pub struct TelemetrySnapshot {
     pub vram_used_gb: Option<f32>,
     pub vram_total_gb: Option<f32>,
     pub gpu_temp_c: Option<f32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpus: Vec<GpuSnapshot>,
     pub gpu_source: &'static str,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub disk_total_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveInfo {
+    pub letter: char,
+    pub root: String,
+    pub used_gb: f64,
+    pub total_gb: f64,
+    pub used_pct: f32,
+}
+
+pub fn sample_mounted_drives(include_remote: bool) -> Vec<DriveInfo> {
+    let mut drives = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    let gb = 1024.0 * 1024.0 * 1024.0;
+
+    for i in 0..26u32 {
+        if (mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{}:\\", letter);
+        let wide = to_wide(&root);
+        unsafe {
+            let dtype = GetDriveTypeW(wide.as_ptr());
+            let wanted = dtype == DRIVE_FIXED
+                || dtype == DRIVE_REMOVABLE
+                || (include_remote && dtype == DRIVE_REMOTE);
+            if !wanted {
+                continue;
+            }
+            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+            if GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) == 0
+                || total == 0
+            {
+                continue;
+            }
+            let used = total.saturating_sub(free);
+            let used_gb = used as f64 / gb;
+            let total_gb = total as f64 / gb;
+            let used_pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            drives.push(DriveInfo {
+                letter,
+                root,
+                used_gb,
+                total_gb,
+                used_pct,
+            });
+        }
+    }
+    drives
 }
 
 #[derive(Debug, Clone, Default)]
@@ -198,21 +263,25 @@ struct NvmlMemory {
 
 type FnNvmlInit = unsafe extern "C" fn() -> i32;
 type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlDeviceGetCount = unsafe extern "C" fn(*mut u32) -> i32;
 type FnNvmlDeviceGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+type FnNvmlDeviceGetName = unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32;
 type FnNvmlDeviceGetUtilizationRates =
     unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
 type FnNvmlDeviceGetMemoryInfo = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type FnNvmlDeviceGetTemperature = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+type FnNvmlDeviceGetPowerUsage = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
 const NVML_TEMPERATURE_GPU: u32 = 0;
 
 struct NvmlBackend {
     module: HMODULE,
-    device: *mut c_void,
+    devices: Vec<(*mut c_void, String)>,
     shutdown: FnNvmlShutdown,
     get_util: FnNvmlDeviceGetUtilizationRates,
     get_mem: FnNvmlDeviceGetMemoryInfo,
     get_temp: FnNvmlDeviceGetTemperature,
+    get_power: Option<FnNvmlDeviceGetPowerUsage>,
 }
 
 impl NvmlBackend {
@@ -291,13 +360,46 @@ impl NvmlBackend {
             }
         };
 
+        let get_count: Option<FnNvmlDeviceGetCount> = load_fn(b"nvmlDeviceGetCount_v2\0")
+            .or_else(|| load_fn(b"nvmlDeviceGetCount\0"))
+            .map(|p| std::mem::transmute(p));
+        let get_name: Option<FnNvmlDeviceGetName> =
+            load_fn(b"nvmlDeviceGetName\0").map(|p| std::mem::transmute(p));
+        let get_power: Option<FnNvmlDeviceGetPowerUsage> =
+            load_fn(b"nvmlDeviceGetPowerUsage\0").map(|p| std::mem::transmute(p));
+
         if init() != 0 {
             FreeLibrary(module);
             return None;
         }
 
-        let mut device = null_mut();
-        if get_handle(0, &mut device) != 0 || device.is_null() {
+        let mut count: u32 = 1;
+        if let Some(gc) = get_count {
+            let mut c = 0u32;
+            if gc(&mut c) == 0 && c > 0 {
+                count = c.min(8);
+            }
+        }
+
+        let mut devices = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let mut dev = null_mut();
+            if get_handle(idx, &mut dev) == 0 && !dev.is_null() {
+                let mut name = format!("GPU {}", idx);
+                if let Some(gn) = get_name {
+                    let mut buf = [0u8; 96];
+                    if gn(dev, buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                        let s = cstr_from_bytes(&buf).trim().to_string();
+                        if !s.is_empty() {
+                            name = s;
+                        }
+                    }
+                }
+                devices.push((dev, name));
+            }
+        }
+
+        if devices.is_empty() {
             shutdown();
             FreeLibrary(module);
             return None;
@@ -305,47 +407,69 @@ impl NvmlBackend {
 
         Some(Self {
             module,
-            device,
+            devices,
             shutdown,
             get_util,
             get_mem,
             get_temp,
+            get_power,
         })
     }
 
-    fn read(&self) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+    fn read_all(&self) -> Vec<GpuSnapshot> {
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let mut out = Vec::with_capacity(self.devices.len());
         unsafe {
-            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-            let gpu_pct = if (self.get_util)(self.device, &mut util) == 0 {
-                Some((util.gpu as f32).clamp(0.0, 100.0))
-            } else {
-                None
-            };
+            for (index, (dev, name)) in self.devices.iter().enumerate() {
+                let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+                let usage_pct = if (self.get_util)(*dev, &mut util) == 0 {
+                    Some((util.gpu as f32).clamp(0.0, 100.0))
+                } else {
+                    None
+                };
 
-            let mut mem = NvmlMemory {
-                total: 0,
-                free: 0,
-                used: 0,
-            };
-            let (vram_used, vram_total) = if (self.get_mem)(self.device, &mut mem) == 0 {
-                let gb = 1024.0 * 1024.0 * 1024.0;
-                (
-                    Some((mem.used as f64 / gb) as f32),
-                    Some((mem.total as f64 / gb) as f32),
-                )
-            } else {
-                (None, None)
-            };
+                let mut mem = NvmlMemory {
+                    total: 0,
+                    free: 0,
+                    used: 0,
+                };
+                let (vram_used_gb, vram_total_gb) = if (self.get_mem)(*dev, &mut mem) == 0 {
+                    (
+                        Some((mem.used as f64 / gb) as f32),
+                        Some((mem.total as f64 / gb) as f32),
+                    )
+                } else {
+                    (None, None)
+                };
 
-            let mut temp = 0u32;
-            let gpu_temp = if (self.get_temp)(self.device, NVML_TEMPERATURE_GPU, &mut temp) == 0 {
-                Some(temp as f32)
-            } else {
-                None
-            };
+                let mut temp = 0u32;
+                let temp_c = if (self.get_temp)(*dev, NVML_TEMPERATURE_GPU, &mut temp) == 0 {
+                    Some(temp as f32)
+                } else {
+                    None
+                };
 
-            (gpu_pct, vram_used, vram_total, gpu_temp)
+                let power_w = self.get_power.and_then(|gp| {
+                    let mut mw = 0u32;
+                    if gp(*dev, &mut mw) == 0 {
+                        Some(mw as f32 / 1000.0)
+                    } else {
+                        None
+                    }
+                });
+
+                out.push(GpuSnapshot {
+                    index,
+                    name: name.clone(),
+                    usage_pct,
+                    vram_used_gb,
+                    vram_total_gb,
+                    temp_c,
+                    power_w,
+                });
+            }
         }
+        out
     }
 }
 
@@ -1084,7 +1208,10 @@ impl TelemetryCollector {
             pdh.collect();
         }
 
-        // 4. CPU Temp (PawnIO -> HWiNFO64 -> MSI Afterburner -> Core Temp -> ACPI PDH Thermal Zone)
+        // 4. CPU Temp & Power (PawnIO -> HWiNFO64 -> MSI Afterburner -> Core Temp -> ACPI PDH Thermal Zone)
+        if let Some(p) = self.pawnio.as_mut() {
+            snap.cpu_power_w = p.read_power_w();
+        }
         if let Some(t) = self.pawnio.as_ref().and_then(|p| p.read_temp_c()) {
             snap.cpu_temp_c = Some(t);
             snap.cpu_temp_source = "PawnIO";
@@ -1106,18 +1233,31 @@ impl TelemetryCollector {
             snap.cpu_temp_source = "N/A";
         }
 
-        // 5. GPU & VRAM (NVML -> PDH fallback)
+        // 5. GPU & VRAM (NVML multi-GPU -> PDH fallback)
         if let Some(nvml) = self.nvml.as_ref() {
-            let (gpu_pct, vram_used, vram_total, gpu_temp) = nvml.read();
-            snap.gpu_usage_pct = gpu_pct;
-            snap.vram_used_gb = vram_used;
-            snap.vram_total_gb = vram_total;
-            snap.gpu_temp_c = gpu_temp;
+            let gpus = nvml.read_all();
+            if let Some(first) = gpus.first() {
+                snap.gpu_usage_pct = first.usage_pct;
+                snap.vram_used_gb = first.vram_used_gb;
+                snap.vram_total_gb = first.vram_total_gb;
+                snap.gpu_temp_c = first.temp_c;
+                snap.gpu_power_w = first.power_w;
+            }
+            snap.gpus = gpus;
             snap.gpu_source = "NVML";
         } else if let Some(pdh) = self.pdh.as_ref() {
             let (gpu_pct, vram_used) = pdh.read_gpu_fallback();
             snap.gpu_usage_pct = gpu_pct;
             snap.vram_used_gb = vram_used;
+            snap.gpus.push(GpuSnapshot {
+                index: 0,
+                name: "GPU 0".to_string(),
+                usage_pct: gpu_pct,
+                vram_used_gb: vram_used,
+                vram_total_gb: None,
+                temp_c: None,
+                power_w: None,
+            });
             snap.gpu_source = "PDH";
         } else {
             snap.gpu_source = "N/A";

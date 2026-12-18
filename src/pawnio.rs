@@ -1,19 +1,24 @@
 use std::arch::x86_64::__cpuid;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::time::Instant;
 
 use crate::win32::*;
 
 const AMD_FAMILY_17_BIN: &[u8] = include_bytes!("../assets/pawnio/AMDFamily17.bin");
 const INTEL_MSR_BIN: &[u8] = include_bytes!("../assets/pawnio/IntelMSR.bin");
 
-// AMD Zen (Family 17h / 19h / 1Ah) Tctl/Tdie SMN register
+// AMD Zen (Family 17h / 19h / 1Ah) Tctl/Tdie SMN register & RAPL MSRs
 const AMD_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
+const MSR_AMD_RAPL_POWER_UNIT: u64 = 0xC001_0299;
+const MSR_AMD_PKG_ENERGY_STATUS: u64 = 0xC001_029B;
 
-// Intel Thermal MSRs
+// Intel Thermal & RAPL MSRs
 const MSR_IA32_THERM_STATUS: u64 = 0x19C;
 const MSR_TEMPERATURE_TARGET: u64 = 0x1A2;
 const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1;
+const MSR_INTEL_RAPL_POWER_UNIT: u64 = 0x606;
+const MSR_INTEL_PKG_ENERGY_STATUS: u64 = 0x611;
 
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 
@@ -49,6 +54,9 @@ pub struct PawnIoCpuTemp {
     handle: HANDLE,
     vendor: CpuVendor,
     intel_tj_max: f32,
+    rapl_energy_unit: Option<f64>,
+    prev_energy_raw: Option<u32>,
+    prev_energy_time: Option<Instant>,
     execute: FnPawnIoExecute,
     close: FnPawnIoClose,
 }
@@ -163,14 +171,97 @@ impl PawnIoCpuTemp {
                 }
             }
 
-            Ok(Self {
+            // Read RAPL energy unit (bits 12:8 = Energy Status Units, 1 / 2^ESU Joules per tick)
+            let unit_msr = match vendor {
+                CpuVendor::Amd => Some(MSR_AMD_RAPL_POWER_UNIT),
+                CpuVendor::Intel => Some(MSR_INTEL_RAPL_POWER_UNIT),
+                CpuVendor::Other => None,
+            };
+            let mut rapl_energy_unit = None;
+            if let Some(msr) = unit_msr {
+                let input = [msr];
+                let mut out = [0u64; 1];
+                let mut ret = 0usize;
+                if execute(
+                    handle,
+                    b"ioctl_read_msr\0".as_ptr(),
+                    input.as_ptr(),
+                    1,
+                    out.as_mut_ptr(),
+                    1,
+                    &mut ret,
+                ) >= 0
+                    && ret > 0
+                {
+                    let esu = ((out[0] >> 8) & 0x1F) as i32;
+                    if (1..=31).contains(&esu) {
+                        rapl_energy_unit = Some(0.5f64.powi(esu));
+                    }
+                }
+            }
+
+            let mut inst = Self {
                 module,
                 handle,
                 vendor,
                 intel_tj_max,
+                rapl_energy_unit,
+                prev_energy_raw: None,
+                prev_energy_time: None,
                 execute,
                 close,
-            })
+            };
+            // Prime initial RAPL energy counter so the first visible sample already has Watts
+            let _ = inst.read_power_w();
+            Ok(inst)
+        }
+    }
+
+    pub fn read_power_w(&mut self) -> Option<f32> {
+        let unit = self.rapl_energy_unit?;
+        let msr = match self.vendor {
+            CpuVendor::Amd => MSR_AMD_PKG_ENERGY_STATUS,
+            CpuVendor::Intel => MSR_INTEL_PKG_ENERGY_STATUS,
+            CpuVendor::Other => return None,
+        };
+        unsafe {
+            let input = [msr];
+            let mut out = [0u64; 1];
+            let mut ret = 0usize;
+            let hr = (self.execute)(
+                self.handle,
+                b"ioctl_read_msr\0".as_ptr(),
+                input.as_ptr(),
+                1,
+                out.as_mut_ptr(),
+                1,
+                &mut ret,
+            );
+            if hr < 0 || ret == 0 {
+                return None;
+            }
+            let raw = out[0] as u32;
+            let now = Instant::now();
+            let watts = match (self.prev_energy_raw, self.prev_energy_time) {
+                (Some(prev), Some(t_prev)) => {
+                    let dt = now.duration_since(t_prev).as_secs_f64();
+                    if dt > 0.05 && dt < 30.0 {
+                        let delta = raw.wrapping_sub(prev) as f64;
+                        let w = (delta * unit / dt) as f32;
+                        if (0.0..=600.0).contains(&w) {
+                            Some(w)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            self.prev_energy_raw = Some(raw);
+            self.prev_energy_time = Some(now);
+            watts
         }
     }
 

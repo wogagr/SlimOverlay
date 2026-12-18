@@ -3,19 +3,20 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use crate::config::AppConfig;
-use crate::metrics::{SystemInfoSnapshot, TelemetrySnapshot};
+use crate::config::{AppConfig, GpuSelection, PowerDisplayMode};
+use crate::metrics::{DriveInfo, GpuSnapshot, SystemInfoSnapshot, TelemetrySnapshot};
 use crate::monitors::DisplayMonitor;
 use crate::win32::*;
 
 pub const GRAPH_HISTORY_LEN: usize = 120;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct UsageSample {
     pub cpu_pct: f32,
     pub ram_pct: f32,
     pub gpu_pct: Option<f32>,
     pub vram_pct: Option<f32>,
+    pub gpus: Vec<(Option<f32>, Option<f32>)>,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
     pub disk_read_bps: f64,
@@ -39,11 +40,26 @@ impl TelemetryHistory {
             (Some(u), Some(t)) if t > 0.0 => Some(((u / t) * 100.0).clamp(0.0, 100.0)),
             _ => None,
         };
+        let gpus = snap
+            .gpus
+            .iter()
+            .map(|g| {
+                let u = g.usage_pct.map(|v| v.clamp(0.0, 100.0));
+                let vp = match (g.vram_used_gb, g.vram_total_gb) {
+                    (Some(used), Some(tot)) if tot > 0.0 => {
+                        Some(((used / tot) * 100.0).clamp(0.0, 100.0))
+                    }
+                    _ => None,
+                };
+                (u, vp)
+            })
+            .collect();
         let sample = UsageSample {
             cpu_pct: snap.cpu_usage_pct.clamp(0.0, 100.0),
             ram_pct: snap.ram_usage_pct.clamp(0.0, 100.0),
             gpu_pct: snap.gpu_usage_pct.map(|v| v.clamp(0.0, 100.0)),
             vram_pct,
+            gpus,
             net_rx_bps: snap.net_rx_bps.max(0.0),
             net_tx_bps: snap.net_tx_bps.max(0.0),
             disk_read_bps: snap.disk_read_bps.max(0.0),
@@ -448,7 +464,7 @@ impl OverlayRenderer {
         history: &TelemetryHistory,
         sys_info: Option<&SystemInfoSnapshot>,
         cfg: &AppConfig,
-    ) {
+    ) -> Option<RECT> {
         unsafe {
             let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
             let scale = dpi as f32 / 96.0;
@@ -464,7 +480,7 @@ impl OverlayRenderer {
             let has_info = cfg.show_info_card && sys_info.is_some();
             let graph_rows = usize::from(has_row1) + usize::from(has_row2);
             if graph_rows == 0 && !has_info {
-                return;
+                return None;
             }
 
             let width = if cfg.graph_separate && !has_info {
@@ -487,7 +503,7 @@ impl OverlayRenderer {
                 height += info_h;
             }
             if width <= 0 || height <= 0 {
-                return;
+                return None;
             }
 
             let font_size = (9.5 * scale).max(8.0);
@@ -514,7 +530,7 @@ impl OverlayRenderer {
                 if !font_bold.is_null() {
                     GdipDeleteFont(font_bold);
                 }
-                return;
+                return None;
             }
 
             let screen_dc = GetDC(null_mut());
@@ -535,7 +551,7 @@ impl OverlayRenderer {
                 GdipDeleteFont(font_bold);
                 DeleteDC(mem_dc);
                 ReleaseDC(null_mut(), screen_dc);
-                return;
+                return None;
             }
 
             let old_bmp = SelectObject(mem_dc, dib);
@@ -546,12 +562,35 @@ impl OverlayRenderer {
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x0000_0000);
 
-                type PctExtractor = fn(&UsageSample) -> Option<f32>;
                 type RateExtractor = fn(&UsageSample) -> f64;
+                enum PctSource {
+                    Cpu,
+                    Ram,
+                    Gpu(usize),
+                    Vram(usize),
+                }
+                impl PctSource {
+                    fn get(&self, s: &UsageSample) -> Option<f32> {
+                        match *self {
+                            PctSource::Cpu => Some(s.cpu_pct),
+                            PctSource::Ram => Some(s.ram_pct),
+                            PctSource::Gpu(idx) => s
+                                .gpus
+                                .get(idx)
+                                .map(|g| g.0)
+                                .unwrap_or(if idx == 0 { s.gpu_pct } else { None }),
+                            PctSource::Vram(idx) => s
+                                .gpus
+                                .get(idx)
+                                .map(|g| g.1)
+                                .unwrap_or(if idx == 0 { s.vram_pct } else { None }),
+                        }
+                    }
+                }
                 struct PctSeries {
-                    name: &'static str,
+                    name: String,
                     rgb: (u8, u8, u8),
-                    extract: PctExtractor,
+                    source: PctSource,
                 }
                 struct RateSeries {
                     name: &'static str,
@@ -560,35 +599,73 @@ impl OverlayRenderer {
                     extract: RateExtractor,
                 }
 
-                let mut row1_series: Vec<PctSeries> = Vec::with_capacity(4);
+                let latest = history.latest().cloned().unwrap_or_default();
+                let gpu_count = latest.gpus.len().max(1);
+                let selected_gpu_indices: Vec<usize> = match cfg.gpu_selection {
+                    GpuSelection::All => (0..gpu_count).collect(),
+                    GpuSelection::Single(idx) => {
+                        if idx < gpu_count {
+                            vec![idx]
+                        } else {
+                            vec![0]
+                        }
+                    }
+                };
+                let multi_gpu = selected_gpu_indices.len() > 1;
+                let gpu_palette: [(u8, u8, u8); 4] = [
+                    (251, 191, 36), // Amber Gold
+                    (248, 113, 113), // Coral Red
+                    (163, 230, 53), // Lime
+                    (244, 114, 182), // Pink
+                ];
+                let vram_palette: [(u8, u8, u8); 4] = [
+                    (192, 132, 252), // Soft Violet
+                    (129, 140, 248), // Indigo
+                    (232, 121, 249), // Fuchsia
+                    (56, 189, 248),  // Sky Cyan
+                ];
+
+                let mut row1_series: Vec<PctSeries> = Vec::with_capacity(8);
                 if has_row1 {
                     if cfg.graph_cpu {
                         row1_series.push(PctSeries {
-                            name: "CPU",
+                            name: "CPU".to_string(),
                             rgb: (56, 189, 248), // Sky Cyan
-                            extract: |s| Some(s.cpu_pct),
+                            source: PctSource::Cpu,
                         });
                     }
                     if cfg.graph_ram {
                         row1_series.push(PctSeries {
-                            name: "RAM",
+                            name: "RAM".to_string(),
                             rgb: (74, 222, 128), // Emerald Green
-                            extract: |s| Some(s.ram_pct),
+                            source: PctSource::Ram,
                         });
                     }
                     if cfg.graph_gpu {
-                        row1_series.push(PctSeries {
-                            name: "GPU",
-                            rgb: (251, 191, 36), // Amber Gold
-                            extract: |s| s.gpu_pct,
-                        });
+                        for &gi in &selected_gpu_indices {
+                            row1_series.push(PctSeries {
+                                name: if multi_gpu {
+                                    format!("G{}", gi)
+                                } else {
+                                    "GPU".to_string()
+                                },
+                                rgb: gpu_palette[gi % gpu_palette.len()],
+                                source: PctSource::Gpu(gi),
+                            });
+                        }
                     }
                     if cfg.graph_vram {
-                        row1_series.push(PctSeries {
-                            name: "VRAM",
-                            rgb: (192, 132, 252), // Soft Violet
-                            extract: |s| s.vram_pct,
-                        });
+                        for &gi in &selected_gpu_indices {
+                            row1_series.push(PctSeries {
+                                name: if multi_gpu {
+                                    format!("V{}", gi)
+                                } else {
+                                    "VRAM".to_string()
+                                },
+                                rgb: vram_palette[gi % vram_palette.len()],
+                                source: PctSource::Vram(gi),
+                            });
+                        }
                     }
                 }
 
@@ -628,7 +705,6 @@ impl OverlayRenderer {
                     }
                 }
 
-                let latest = history.latest().copied().unwrap_or_default();
                 let radius = 6.0 * scale;
                 let layout = RectF {
                     X: 0.0,
@@ -827,7 +903,7 @@ impl OverlayRenderer {
                         for (idx, s) in row1_series.iter().enumerate() {
                             let cx = idx as f32 * (card_w + card_gap);
                             draw_card_frame(cx, cur_y, card_w, row_h_f);
-                            let txt = match (s.extract)(&latest) {
+                            let txt = match s.source.get(&latest) {
                                 Some(v) => format!("{} {:>3.0}%", s.name, v),
                                 None => format!("{}  --%", s.name),
                             };
@@ -836,14 +912,13 @@ impl OverlayRenderer {
                             let plot_left = cx + pad_x;
                             let plot_w = (card_w - pad_x * 2.0).max(1.0);
                             draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
-                            let ext = s.extract;
                             draw_norm_series(
                                 plot_left,
                                 plot_top,
                                 plot_w,
                                 plot_h,
                                 s.rgb,
-                                &move |sm| ext(sm).map(|v| v / 100.0),
+                                &|sm| s.source.get(sm).map(|v| v / 100.0),
                                 true,
                             );
                         }
@@ -853,7 +928,7 @@ impl OverlayRenderer {
                         let legend_y = cur_y + 4.0 * scale;
                         let mut lx = pad_x;
                         for s in &row1_series {
-                            let txt = match (s.extract)(&latest) {
+                            let txt = match s.source.get(&latest) {
                                 Some(v) => format!("{} {:>3.0}%", s.name, v),
                                 None => format!("{}  --%", s.name),
                             };
@@ -868,14 +943,13 @@ impl OverlayRenderer {
                         draw_plot_backdrop(plot_left, plot_top, plot_w, plot_h);
 
                         for s in row1_series.iter().rev() {
-                            let ext = s.extract;
                             draw_norm_series(
                                 plot_left,
                                 plot_top,
                                 plot_w,
                                 plot_h,
                                 s.rgb,
-                                &move |sm| ext(sm).map(|v| v / 100.0),
+                                &|sm| s.source.get(sm).map(|v| v / 100.0),
                                 false,
                             );
                         }
@@ -1177,7 +1251,384 @@ impl OverlayRenderer {
             GdipDeleteFont(font_bold);
             DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
+
+            Some(RECT {
+                left: pos_x,
+                top: pos_y,
+                right: pos_x + width,
+                bottom: pos_y + height,
+            })
         }
+    }
+
+    pub fn render_drives_to_monitor(
+        &self,
+        hwnd: HWND,
+        monitor: &DisplayMonitor,
+        anchor_rect: RECT,
+        drives: &[DriveInfo],
+        cfg: &AppConfig,
+    ) -> Vec<(RECT, String)> {
+        let mut hitboxes = Vec::new();
+        if drives.is_empty() {
+            return hitboxes;
+        }
+
+        unsafe {
+            let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
+            let scale = dpi as f32 / 96.0;
+
+            let font_bold_sz = (10.0 * scale).max(8.5);
+            let font_sub_sz = (8.8 * scale).max(7.5);
+            let mut font_bold = null_mut();
+            let mut font_sub = null_mut();
+            GdipCreateFont(
+                self.font_family,
+                font_bold_sz,
+                FontStyleBold,
+                UnitPixel,
+                &mut font_bold,
+            );
+            GdipCreateFont(
+                self.font_family,
+                font_sub_sz,
+                FontStyleRegular,
+                UnitPixel,
+                &mut font_sub,
+            );
+            if font_bold.is_null() || font_sub.is_null() {
+                if !font_bold.is_null() {
+                    GdipDeleteFont(font_bold);
+                }
+                if !font_sub.is_null() {
+                    GdipDeleteFont(font_sub);
+                }
+                return hitboxes;
+            }
+
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+
+            let pad_x = 10.0 * scale;
+            let pie_sz = 26.0 * scale;
+            let pie_gap = 7.0 * scale;
+            let slot_pad = 10.0 * scale;
+            let div_w = 1.0 * scale;
+
+            // Measure each drive slot width
+            let mut slot_widths: Vec<(f32, String, String)> = Vec::with_capacity(drives.len());
+            let mut content_w = pad_x * 2.0;
+            {
+                let mut tmp_g = null_mut();
+                if GdipCreateFromHDC(mem_dc, &mut tmp_g) == 0 && !tmp_g.is_null() {
+                    GdipSetTextRenderingHint(tmp_g, TextRenderingHintAntiAliasGridFit);
+                    let layout = RectF {
+                        X: 0.0,
+                        Y: 0.0,
+                        Width: 300.0,
+                        Height: 24.0 * scale,
+                    };
+                    for (i, d) in drives.iter().enumerate() {
+                        if i > 0 {
+                            content_w += slot_pad * 2.0 + div_w;
+                        }
+                        let top_txt = format!("{}: {:>3.0}%", d.letter, d.used_pct);
+                        let sub_txt = format!(
+                            "{}/{}",
+                            format_storage_gb(d.used_gb),
+                            format_storage_gb(d.total_gb)
+                        );
+                        let w_top: Vec<u16> = top_txt.encode_utf16().collect();
+                        let w_sub: Vec<u16> = sub_txt.encode_utf16().collect();
+                        let mut b_top = RectF::default();
+                        let mut b_sub = RectF::default();
+                        GdipMeasureString(
+                            tmp_g,
+                            w_top.as_ptr(),
+                            w_top.len() as i32,
+                            font_bold,
+                            &layout,
+                            self.string_format,
+                            &mut b_top,
+                            null_mut(),
+                            null_mut(),
+                        );
+                        GdipMeasureString(
+                            tmp_g,
+                            w_sub.as_ptr(),
+                            w_sub.len() as i32,
+                            font_sub,
+                            &layout,
+                            self.string_format,
+                            &mut b_sub,
+                            null_mut(),
+                            null_mut(),
+                        );
+                        let text_w = b_top.Width.max(b_sub.Width).ceil();
+                        let sw = pie_sz + pie_gap + text_w;
+                        content_w += sw;
+                        slot_widths.push((sw, top_txt, sub_txt));
+                    }
+                    GdipDeleteGraphics(tmp_g);
+                }
+            }
+
+            let anchor_w = anchor_rect.right - anchor_rect.left;
+            let mon_w = monitor.rect.right - monitor.rect.left;
+            let width = (content_w.ceil() as i32).max(anchor_w).min(mon_w);
+            let height = (42.0 * scale).round() as i32;
+            if width <= 0 || height <= 0 {
+                GdipDeleteFont(font_bold);
+                GdipDeleteFont(font_sub);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return hitboxes;
+            }
+
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dib.is_null() {
+                GdipDeleteFont(font_bold);
+                GdipDeleteFont(font_sub);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return hitboxes;
+            }
+
+            let old_bmp = SelectObject(mem_dc, dib);
+
+            let mut g = null_mut();
+            if GdipCreateFromHDC(mem_dc, &mut g) == 0 && !g.is_null() {
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+                GdipGraphicsClear(g, 0x0000_0000);
+
+                // Rounded translucent bar matching overlay aesthetic
+                let radius = 6.0 * scale;
+                let bg_path = create_rounded_rect(
+                    0.5,
+                    0.5,
+                    (width as f32) - 1.0,
+                    (height as f32) - 1.0,
+                    radius,
+                );
+                if !bg_path.is_null() {
+                    let mut bg_brush = null_mut();
+                    GdipCreateSolidFill(argb(cfg.opacity, 15, 18, 25), &mut bg_brush);
+                    if !bg_brush.is_null() {
+                        GdipFillPath(g, bg_brush, bg_path);
+                        GdipDeleteBrush(bg_brush);
+                    }
+                    let mut border_pen = null_mut();
+                    GdipCreatePen1(argb(42, 255, 255, 255), 1.0, UnitPixel, &mut border_pen);
+                    if !border_pen.is_null() {
+                        GdipDrawPath(g, border_pen, bg_path);
+                        GdipDeletePen(border_pen);
+                    }
+                    GdipDeletePath(bg_path);
+                }
+
+                let mut div_pen = null_mut();
+                GdipCreatePen1(argb(38, 255, 255, 255), 1.0, UnitPixel, &mut div_pen);
+                let mut free_brush = null_mut();
+                GdipCreateSolidFill(argb(185, 38, 46, 62), &mut free_brush);
+                let mut ring_pen = null_mut();
+                GdipCreatePen1(argb(65, 255, 255, 255), 1.0, UnitPixel, &mut ring_pen);
+                let mut sub_brush = null_mut();
+                GdipCreateSolidFill(argb(220, 148, 163, 184), &mut sub_brush);
+
+                // Distribute extra space evenly across slots when bar stretches to anchor_w
+                let n = drives.len();
+                let extra = ((width as f32) - content_w).max(0.0);
+                let extra_per_slot = if n > 0 { extra / (n as f32) } else { 0.0 };
+
+                let mut x = pad_x;
+                let pie_y = ((height as f32) - pie_sz) * 0.5;
+                let top_y = 6.0 * scale;
+                let sub_y = 22.0 * scale;
+
+                for (i, (d, (sw, top_txt, sub_txt))) in
+                    drives.iter().zip(slot_widths.iter()).enumerate()
+                {
+                    if i > 0 {
+                        x += slot_pad;
+                        if !div_pen.is_null() {
+                            GdipDrawLine(
+                                g,
+                                div_pen,
+                                x,
+                                8.0 * scale,
+                                x,
+                                (height as f32) - 8.0 * scale,
+                            );
+                        }
+                        x += div_w + slot_pad;
+                    }
+
+                    let slot_start = x;
+                    let slot_total_w = *sw + extra_per_slot;
+
+                    // Pie chart: background circle (free) + filled slice (used) starting at 12 o'clock
+                    let pie_x = x;
+                    if !free_brush.is_null() {
+                        GdipFillEllipse(g, free_brush, pie_x, pie_y, pie_sz, pie_sz);
+                    }
+                    let slice_col = color_usage(d.used_pct);
+                    let sweep = (d.used_pct.clamp(0.0, 100.0) / 100.0) * 360.0;
+                    if sweep > 0.5 {
+                        let mut slice_brush = null_mut();
+                        GdipCreateSolidFill(slice_col, &mut slice_brush);
+                        if !slice_brush.is_null() {
+                            GdipFillPie(
+                                g,
+                                slice_brush,
+                                pie_x,
+                                pie_y,
+                                pie_sz,
+                                pie_sz,
+                                -90.0,
+                                sweep,
+                            );
+                            GdipDeleteBrush(slice_brush);
+                        }
+                    }
+                    if !ring_pen.is_null() {
+                        GdipDrawEllipse(g, ring_pen, pie_x, pie_y, pie_sz, pie_sz);
+                    }
+
+                    // Two-line drive text: "C:  62%" and "584G/931G"
+                    let tx = pie_x + pie_sz + pie_gap;
+                    let w_top: Vec<u16> = top_txt.encode_utf16().collect();
+                    let w_sub: Vec<u16> = sub_txt.encode_utf16().collect();
+                    let mut top_brush = null_mut();
+                    GdipCreateSolidFill(argb(255, 241, 245, 249), &mut top_brush);
+                    if !top_brush.is_null() {
+                        let r = RectF {
+                            X: tx,
+                            Y: top_y,
+                            Width: slot_total_w,
+                            Height: 16.0 * scale,
+                        };
+                        GdipDrawString(
+                            g,
+                            w_top.as_ptr(),
+                            w_top.len() as i32,
+                            font_bold,
+                            &r,
+                            self.string_format,
+                            top_brush,
+                        );
+                        GdipDeleteBrush(top_brush);
+                    }
+                    if !sub_brush.is_null() {
+                        let r = RectF {
+                            X: tx,
+                            Y: sub_y,
+                            Width: slot_total_w,
+                            Height: 16.0 * scale,
+                        };
+                        GdipDrawString(
+                            g,
+                            w_sub.as_ptr(),
+                            w_sub.len() as i32,
+                            font_sub,
+                            &r,
+                            self.string_format,
+                            sub_brush,
+                        );
+                    }
+
+                    hitboxes.push((
+                        RECT {
+                            left: (slot_start - slot_pad * 0.5).max(0.0).round() as i32,
+                            top: 0,
+                            right: (slot_start + slot_total_w + slot_pad * 0.5)
+                                .min(width as f32)
+                                .round() as i32,
+                            bottom: height,
+                        },
+                        d.root.clone(),
+                    ));
+
+                    x += slot_total_w;
+                }
+
+                if !div_pen.is_null() {
+                    GdipDeletePen(div_pen);
+                }
+                if !free_brush.is_null() {
+                    GdipDeleteBrush(free_brush);
+                }
+                if !ring_pen.is_null() {
+                    GdipDeletePen(ring_pen);
+                }
+                if !sub_brush.is_null() {
+                    GdipDeleteBrush(sub_brush);
+                }
+                GdipDeleteGraphics(g);
+            }
+
+            let gap = (6.0 * scale).round() as i32;
+            let pos_x = (anchor_rect.right - width).max(monitor.rect.left);
+            let pos_y = anchor_rect.bottom + gap;
+
+            let dst_pt = POINT { x: pos_x, y: pos_y };
+            let win_sz = SIZE {
+                cx: width,
+                cy: height,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA,
+            };
+
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &dst_pt,
+                &win_sz,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+
+            let insert_after = if cfg.graph_always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_BOTTOM
+            };
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            GdipDeleteFont(font_bold);
+            GdipDeleteFont(font_sub);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+
+        hitboxes
     }
 }
 
@@ -1305,28 +1756,53 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         Some(v) => format!("{:3.0}°C", v),
         None => " --°C".to_string(),
     };
+    let fmt_watts = |w: Option<f32>| match w {
+        Some(v) => format!(" {:3.0}W", v),
+        None => "  --W".to_string(),
+    };
+    let power_col = argb(255, 250, 204, 21); // warm yellow-amber
 
-    // Group 1: CPU Usage + CPU Temp
+    let show_per_device_power = cfg.power_mode == PowerDisplayMode::Full;
+    let show_total_power = cfg.power_mode != PowerDisplayMode::Off;
+
+    // Group 1: CPU Usage + CPU Temp (+ optional CPU Power)
+    let mut cpu_spans = vec![
+        Span {
+            text: if compact { "C " } else { "CPU " }.to_string(),
+            color: label_col,
+            bold: false,
+        },
+        Span {
+            text: format!("{:3.0}% ", snap.cpu_usage_pct),
+            color: color_usage(snap.cpu_usage_pct),
+            bold: true,
+        },
+        Span {
+            text: fmt_temp(snap.cpu_temp_c),
+            color: color_temp(snap.cpu_temp_c),
+            bold: false,
+        },
+    ];
+    if show_per_device_power {
+        cpu_spans.push(Span {
+            text: fmt_watts(snap.cpu_power_w),
+            color: if snap.cpu_power_w.is_some() {
+                power_col
+            } else {
+                dim_col
+            },
+            bold: false,
+        });
+    }
     let cpu_group = Group {
-        template: if compact { "C 100% 100°C" } else { "CPU 100% 100°C" },
+        template: match (compact, show_per_device_power) {
+            (true, true) => "C 100% 100°C 999W",
+            (true, false) => "C 100% 100°C",
+            (false, true) => "CPU 100% 100°C 999W",
+            (false, false) => "CPU 100% 100°C",
+        },
         bar_pct: None,
-        spans: vec![
-            Span {
-                text: if compact { "C " } else { "CPU " }.to_string(),
-                color: label_col,
-                bold: false,
-            },
-            Span {
-                text: format!("{:3.0}% ", snap.cpu_usage_pct),
-                color: color_usage(snap.cpu_usage_pct),
-                bold: true,
-            },
-            Span {
-                text: fmt_temp(snap.cpu_temp_c),
-                color: color_temp(snap.cpu_temp_c),
-                bold: false,
-            },
-        ],
+        spans: cpu_spans,
     };
 
     // Group 2: RAM Usage
@@ -1369,18 +1845,64 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         ],
     };
 
-    // Group 3: GPU Usage + GPU Temp
-    let gpu_pct_str = match snap.gpu_usage_pct {
-        Some(p) => format!("{:3.0}% ", p),
-        None => " --% ".to_string(),
+    let mut groups = vec![cpu_group, ram_group];
+
+    // Group 3 & 4: GPU Usage + Temp (+ optional Power) & VRAM (supports single or multi-GPU)
+    let fallback_gpu = GpuSnapshot {
+        index: 0,
+        name: "GPU 0".to_string(),
+        usage_pct: snap.gpu_usage_pct,
+        vram_used_gb: snap.vram_used_gb,
+        vram_total_gb: snap.vram_total_gb,
+        temp_c: snap.gpu_temp_c,
+        power_w: snap.gpu_power_w,
     };
-    let gpu_pct_col = snap.gpu_usage_pct.map_or(dim_col, color_usage);
-    let gpu_group = Group {
-        template: if compact { "G 100% 100°C" } else { "GPU 100% 100°C" },
-        bar_pct: None,
-        spans: vec![
+    let selected_gpus: Vec<&GpuSnapshot> = if snap.gpus.is_empty() {
+        vec![&fallback_gpu]
+    } else {
+        match cfg.gpu_selection {
+            GpuSelection::All => snap.gpus.iter().collect(),
+            GpuSelection::Single(idx) => {
+                if let Some(g) = snap.gpus.get(idx) {
+                    vec![g]
+                } else {
+                    vec![&snap.gpus[0]]
+                }
+            }
+        }
+    };
+    let multi_gpu = selected_gpus.len() > 1;
+
+    for gpu in selected_gpus {
+        let gpu_pct_str = match gpu.usage_pct {
+            Some(p) => format!("{:3.0}% ", p),
+            None => " --% ".to_string(),
+        };
+        let gpu_pct_col = gpu.usage_pct.map_or(dim_col, color_usage);
+        let gpu_label = if multi_gpu {
+            if compact {
+                format!("G{} ", gpu.index)
+            } else {
+                format!("GPU{} ", gpu.index)
+            }
+        } else if compact {
+            "G ".to_string()
+        } else {
+            "GPU ".to_string()
+        };
+        let gpu_template = match (compact, multi_gpu, show_per_device_power) {
+            (true, true, true) => "G0 100% 100°C 999W",
+            (true, true, false) => "G0 100% 100°C",
+            (true, false, true) => "G 100% 100°C 999W",
+            (true, false, false) => "G 100% 100°C",
+            (false, true, true) => "GPU0 100% 100°C 999W",
+            (false, true, false) => "GPU0 100% 100°C",
+            (false, false, true) => "GPU 100% 100°C 999W",
+            (false, false, false) => "GPU 100% 100°C",
+        };
+        let mut gpu_spans = vec![
             Span {
-                text: if compact { "G " } else { "GPU " }.to_string(),
+                text: gpu_label,
                 color: label_col,
                 bold: false,
             },
@@ -1390,62 +1912,90 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
                 bold: true,
             },
             Span {
-                text: fmt_temp(snap.gpu_temp_c),
-                color: color_temp(snap.gpu_temp_c),
+                text: fmt_temp(gpu.temp_c),
+                color: color_temp(gpu.temp_c),
                 bold: false,
             },
-        ],
-    };
-
-    // Group 4: VRAM Usage
-    let vram_wide = snap.vram_total_gb.unwrap_or(0.0) >= 99.5;
-    let (vram_str, vram_col, vram_pct) = match (snap.vram_used_gb, snap.vram_total_gb) {
-        (Some(used), Some(total)) if total > 0.0 => {
-            let pct = (used / total) * 100.0;
-            let text = if compact {
-                if vram_wide {
-                    format!("{:5.1}G", used)
+        ];
+        if show_per_device_power {
+            gpu_spans.push(Span {
+                text: fmt_watts(gpu.power_w),
+                color: if gpu.power_w.is_some() {
+                    power_col
                 } else {
-                    format!("{:4.1}G", used)
-                }
-            } else if vram_wide {
-                format!("{:5.1}/{:3.0}G", used, total)
-            } else {
-                format!("{:4.1}/{:2.0}G", used, total)
-            };
-            (text, color_usage(pct), pct)
-        }
-        (Some(used), _) => (format!("{:4.1}G", used), color_usage(0.0), 0.0),
-        _ => (
-            if compact { " --.-G" } else { " --.-/--G" }.to_string(),
-            dim_col,
-            0.0,
-        ),
-    };
-    let vram_template = match (compact, vram_wide) {
-        (true, true) => "V 999.9G",
-        (true, false) => "V 99.9G",
-        (false, true) => "VRAM 999.9/999G",
-        (false, false) => "VRAM 99.9/99G",
-    };
-    let vram_group = Group {
-        template: vram_template,
-        bar_pct: if show_mem_bars { Some(vram_pct) } else { None },
-        spans: vec![
-            Span {
-                text: if compact { "V " } else { "VRAM " }.to_string(),
-                color: label_col,
+                    dim_col
+                },
                 bold: false,
-            },
-            Span {
-                text: vram_str,
-                color: vram_col,
-                bold: true,
-            },
-        ],
-    };
+            });
+        }
+        groups.push(Group {
+            template: gpu_template,
+            bar_pct: None,
+            spans: gpu_spans,
+        });
 
-    let mut groups = vec![cpu_group, ram_group, gpu_group, vram_group];
+        let vram_wide = gpu.vram_total_gb.unwrap_or(0.0) >= 99.5;
+        let (vram_str, vram_col, vram_pct) = match (gpu.vram_used_gb, gpu.vram_total_gb) {
+            (Some(used), Some(total)) if total > 0.0 => {
+                let pct = (used / total) * 100.0;
+                let text = if compact {
+                    if vram_wide {
+                        format!("{:5.1}G", used)
+                    } else {
+                        format!("{:4.1}G", used)
+                    }
+                } else if vram_wide {
+                    format!("{:5.1}/{:3.0}G", used, total)
+                } else {
+                    format!("{:4.1}/{:2.0}G", used, total)
+                };
+                (text, color_usage(pct), pct)
+            }
+            (Some(used), _) => (format!("{:4.1}G", used), color_usage(0.0), 0.0),
+            _ => (
+                if compact { " --.-G" } else { " --.-/--G" }.to_string(),
+                dim_col,
+                0.0,
+            ),
+        };
+        let vram_label = if multi_gpu {
+            if compact {
+                format!("V{} ", gpu.index)
+            } else {
+                format!("VRAM{} ", gpu.index)
+            }
+        } else if compact {
+            "V ".to_string()
+        } else {
+            "VRAM ".to_string()
+        };
+        let vram_template = match (compact, multi_gpu, vram_wide) {
+            (true, true, true) => "V0 999.9G",
+            (true, true, false) => "V0 99.9G",
+            (true, false, true) => "V 999.9G",
+            (true, false, false) => "V 99.9G",
+            (false, true, true) => "VRAM0 999.9/999G",
+            (false, true, false) => "VRAM0 99.9/99G",
+            (false, false, true) => "VRAM 999.9/999G",
+            (false, false, false) => "VRAM 99.9/99G",
+        };
+        groups.push(Group {
+            template: vram_template,
+            bar_pct: if show_mem_bars { Some(vram_pct) } else { None },
+            spans: vec![
+                Span {
+                    text: vram_label,
+                    color: label_col,
+                    bold: false,
+                },
+                Span {
+                    text: vram_str,
+                    color: vram_col,
+                    bold: true,
+                },
+            ],
+        });
+    }
 
     // Group 5: Network Datarate (Down / Up)
     if cfg.show_net {
@@ -1516,11 +2066,74 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         });
     }
 
+    // Group 7: Combined Measured Power (CPU + all GPUs)
+    if show_total_power {
+        let mut total_w = 0.0f32;
+        let mut any_w = false;
+        if let Some(cw) = snap.cpu_power_w {
+            total_w += cw;
+            any_w = true;
+        }
+        if snap.gpus.is_empty() {
+            if let Some(gw) = snap.gpu_power_w {
+                total_w += gw;
+                any_w = true;
+            }
+        } else {
+            for g in &snap.gpus {
+                if let Some(gw) = g.power_w {
+                    total_w += gw;
+                    any_w = true;
+                }
+            }
+        }
+        let pwr_str = if any_w {
+            format!("{:4.0}W", total_w)
+        } else {
+            "  --W".to_string()
+        };
+        let pwr_col = if !any_w {
+            dim_col
+        } else if total_w >= 650.0 {
+            argb(255, 248, 113, 113) // coral red
+        } else if total_w >= 400.0 {
+            argb(255, 251, 191, 36) // amber
+        } else {
+            power_col
+        };
+        groups.push(Group {
+            template: if compact { "P 9999W" } else { "PWR 9999W" },
+            bar_pct: None,
+            spans: vec![
+                Span {
+                    text: if compact { "P " } else { "PWR " }.to_string(),
+                    color: label_col,
+                    bold: false,
+                },
+                Span {
+                    text: pwr_str,
+                    color: pwr_col,
+                    bold: any_w,
+                },
+            ],
+        });
+    }
+
     groups
 }
 
 fn format_rate_compact(bps: f64) -> String {
     format!("{}/s", format_rate(bps).trim())
+}
+
+fn format_storage_gb(gb: f64) -> String {
+    if gb >= 1000.0 {
+        format!("{:.1}T", gb / 1024.0)
+    } else if gb >= 100.0 {
+        format!("{:.0}G", gb)
+    } else {
+        format!("{:.1}G", gb)
+    }
 }
 
 fn format_uptime(secs: u64) -> String {
