@@ -245,7 +245,7 @@ impl AppConfig {
                     }
                     "right_offset_px" => {
                         if let Ok(px) = v.parse::<i32>() {
-                            cfg.right_offset_px = px.clamp(0, 600);
+                            cfg.right_offset_px = px.clamp(0, 2000);
                         }
                     }
                     "refresh_ms" => {

@@ -36,7 +36,19 @@ pub type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) 
 
 // Window styles
 pub const WS_POPUP: DWORD = 0x8000_0000;
+pub const WS_CHILD: DWORD = 0x4000_0000;
 pub const WS_VISIBLE: DWORD = 0x1000_0000;
+pub const WS_BORDER: DWORD = 0x0080_0000;
+pub const WS_CAPTION: DWORD = 0x00C0_0000;
+pub const WS_SYSMENU: DWORD = 0x0008_0000;
+pub const WS_TABSTOP: DWORD = 0x0001_0000;
+pub const ES_AUTOHSCROLL: DWORD = 0x0080;
+pub const ES_NUMBER: DWORD = 0x2000;
+pub const BS_PUSHBUTTON: DWORD = 0x0000;
+pub const BS_DEFPUSHBUTTON: DWORD = 0x0001;
+pub const IDOK: usize = 1;
+pub const IDCANCEL: usize = 2;
+pub const DEFAULT_GUI_FONT: INT = 17;
 
 pub const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 pub const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
@@ -46,9 +58,12 @@ pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
 
 // Window messages
 pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_CLOSE: UINT = 0x0010;
 pub const WM_SETCURSOR: UINT = 0x0020;
+pub const WM_SETFONT: UINT = 0x0030;
 pub const WM_WINDOWPOSCHANGING: UINT = 0x0046;
 pub const WM_DISPLAYCHANGE: UINT = 0x007E;
+pub const EM_SETSEL: UINT = 0x00B1;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_LBUTTONUP: UINT = 0x0202;
@@ -792,6 +807,16 @@ extern "system" {
 extern "system" {
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+    pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: INT) -> INT;
+    pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn IsDialogMessageW(hDlg: HWND, lpMsg: *const MSG) -> BOOL;
+    pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn GetStockObject(i: INT) -> HGDIOBJ;
 }
 
 #[link(name = "kernel32")]

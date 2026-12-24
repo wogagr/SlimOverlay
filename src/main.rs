@@ -34,6 +34,7 @@ const HOVER_PAD_PX: i32 = 4;
 const OVERLAY_CLASS_NAME: &str = "SlimOverlay2BarClass";
 const GRAPH_CLASS_NAME: &str = "SlimOverlay2GraphClass";
 const DRIVES_CLASS_NAME: &str = "SlimOverlay2DrivesClass";
+const DIALOG_CLASS_NAME: &str = "SlimOverlay2OffsetDlgClass";
 const CTRL_CLASS_NAME: &str = "SlimOverlay2CtrlClass";
 
 struct OverlayInstance {
@@ -91,6 +92,199 @@ impl Drop for AppState {
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static OFFSET_DLG_STATE: RefCell<OffsetDlgState> = const { RefCell::new(OffsetDlgState::new()) };
+}
+
+struct OffsetDlgState {
+    edit_hwnd: HWND,
+    done: bool,
+    result: Option<i32>,
+}
+
+impl OffsetDlgState {
+    const fn new() -> Self {
+        Self {
+            edit_hwnd: null_mut(),
+            done: false,
+            result: None,
+        }
+    }
+}
+
+unsafe extern "system" fn offset_dlg_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let cmd = wparam & 0xFFFF;
+            if cmd == IDOK {
+                let val = OFFSET_DLG_STATE.with(|cell| {
+                    let st = cell.borrow();
+                    if st.edit_hwnd.is_null() {
+                        return None;
+                    }
+                    let mut buf = [0u16; 32];
+                    let len = GetWindowTextW(st.edit_hwnd, buf.as_mut_ptr(), buf.len() as INT);
+                    if len <= 0 {
+                        return None;
+                    }
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    s.trim().parse::<i32>().ok().map(|v| v.clamp(0, 2000))
+                });
+                OFFSET_DLG_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.result = val;
+                    st.done = true;
+                });
+                DestroyWindow(hwnd);
+                0
+            } else if cmd == IDCANCEL {
+                OFFSET_DLG_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.result = None;
+                    st.done = true;
+                });
+                DestroyWindow(hwnd);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_CLOSE => {
+            OFFSET_DLG_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.result = None;
+                st.done = true;
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<i32> {
+    let dlg_w = 290;
+    let dlg_h = 132;
+    let scr_w = GetSystemMetrics(SM_CXSCREEN);
+    let scr_h = GetSystemMetrics(SM_CYSCREEN);
+    let x = ((scr_w - dlg_w) / 2).max(0);
+    let y = ((scr_h - dlg_h) / 2).max(0);
+
+    let dlg = CreateWindowExW(
+        WS_EX_TOPMOST,
+        to_wide(DIALOG_CLASS_NAME).as_ptr(),
+        to_wide("Overlay Right Offset").as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x,
+        y,
+        dlg_w,
+        dlg_h,
+        null_mut(),
+        null_mut(),
+        hinstance,
+        null(),
+    );
+    if dlg.is_null() {
+        return None;
+    }
+
+    let font = GetStockObject(DEFAULT_GUI_FONT) as WPARAM;
+    let lbl = CreateWindowExW(
+        0,
+        to_wide("STATIC").as_ptr(),
+        to_wide("Right offset (logical px, 0 - 2000):").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        14,
+        14,
+        248,
+        18,
+        dlg,
+        null_mut(),
+        hinstance,
+        null(),
+    );
+    let edit = CreateWindowExW(
+        0,
+        to_wide("EDIT").as_ptr(),
+        to_wide(&current_px.to_string()).as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        14,
+        36,
+        248,
+        24,
+        dlg,
+        null_mut(),
+        hinstance,
+        null(),
+    );
+    let ok_btn = CreateWindowExW(
+        0,
+        to_wide("BUTTON").as_ptr(),
+        to_wide("OK").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        98,
+        70,
+        78,
+        26,
+        dlg,
+        IDOK as HMENU,
+        hinstance,
+        null(),
+    );
+    let cancel_btn = CreateWindowExW(
+        0,
+        to_wide("BUTTON").as_ptr(),
+        to_wide("Cancel").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        184,
+        70,
+        78,
+        26,
+        dlg,
+        IDCANCEL as HMENU,
+        hinstance,
+        null(),
+    );
+
+    for ctrl in [lbl, edit, ok_btn, cancel_btn] {
+        if !ctrl.is_null() {
+            SendMessageW(ctrl, WM_SETFONT, font, 1);
+        }
+    }
+
+    OFFSET_DLG_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.edit_hwnd = edit;
+        st.done = false;
+        st.result = None;
+    });
+
+    SetForegroundWindow(dlg);
+    if !edit.is_null() {
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+
+    let mut msg: MSG = zeroed();
+    while !OFFSET_DLG_STATE.with(|c| c.borrow().done) {
+        if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+            break;
+        }
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    OFFSET_DLG_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.edit_hwnd = null_mut();
+        st.result.take()
+    })
 }
 
 unsafe fn create_overlay_window(hinstance: HINSTANCE) -> HWND {
@@ -634,6 +828,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
             let mut should_quit = false;
+            let mut custom_offset_ctx: Option<(HINSTANCE, i32)> = None;
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(state) = guard.as_mut() {
@@ -811,6 +1006,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 state.config.save();
                                 update_overlay(state);
                             }
+                            CMD_OFFSET_CUSTOM => {
+                                custom_offset_ctx =
+                                    Some((state.hinstance, state.config.right_offset_px));
+                            }
                             CMD_OPACITY_HIGH => {
                                 state.config.opacity = 242;
                                 state.config.save();
@@ -907,6 +1106,19 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     }
                 }
             });
+            if let Some((hinst, cur_px)) = custom_offset_ctx {
+                if let Some(new_px) = prompt_custom_offset(hinst, cur_px) {
+                    APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(state) = guard.as_mut() {
+                                state.config.right_offset_px = new_px;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                        }
+                    });
+                }
+            }
             if should_quit {
                 DestroyWindow(hwnd);
             }
@@ -1025,10 +1237,27 @@ fn main() {
             hIconSm: null_mut(),
         };
 
+        let dlg_class = to_wide(DIALOG_CLASS_NAME);
+        let wc_dlg = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as UINT,
+            style: 0,
+            lpfnWndProc: Some(offset_dlg_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: (15usize + 1) as HBRUSH, // COLOR_BTNFACE + 1
+            lpszMenuName: null(),
+            lpszClassName: dlg_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+
         if RegisterClassExW(&wc_ctrl) == 0
             || RegisterClassExW(&wc_ov) == 0
             || RegisterClassExW(&wc_graph) == 0
             || RegisterClassExW(&wc_drives) == 0
+            || RegisterClassExW(&wc_dlg) == 0
         {
             if !mutex.is_null() {
                 CloseHandle(mutex);

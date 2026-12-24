@@ -41,6 +41,7 @@ pub const CMD_GPU_SINGLE_MAX: usize = 2107;
 pub const CMD_OFFSET_DEFAULT: usize = 2010;
 pub const CMD_OFFSET_WIDE: usize = 2011;
 pub const CMD_OFFSET_EDGE: usize = 2012;
+pub const CMD_OFFSET_CUSTOM: usize = 2025;
 pub const CMD_OPACITY_HIGH: usize = 2020;
 pub const CMD_OPACITY_MED: usize = 2021;
 pub const CMD_OPACITY_LOW: usize = 2022;
@@ -359,6 +360,15 @@ pub fn show_tray_context_menu(
             "Near Right Edge (12px)",
             cfg.right_offset_px == 12,
         );
+        AppendMenuW(pos_menu, MF_SEPARATOR, 0, null());
+        let is_custom =
+            cfg.right_offset_px != 152 && cfg.right_offset_px != 184 && cfg.right_offset_px != 12;
+        let custom_label = if is_custom {
+            format!("Custom Offset... ({}px)", cfg.right_offset_px)
+        } else {
+            "Custom Offset...".to_string()
+        };
+        add_item(pos_menu, CMD_OFFSET_CUSTOM, &custom_label, is_custom);
         let pos_label = to_wide("Position");
         AppendMenuW(menu, MF_POPUP, pos_menu as usize, pos_label.as_ptr());
 
