@@ -29,7 +29,7 @@ use win32::*;
 const TIMER_UPDATE: usize = 1;
 const TIMER_HOVER: usize = 2;
 const WM_DRIVES_READY: UINT = WM_APP + 2;
-const HOVER_POLL_MS: u32 = 60;
+const HOVER_POLL_MS: u32 = 100;
 const HOVER_PAD_PX: i32 = 4;
 const OVERLAY_CLASS_NAME: &str = "SlimOverlay2BarClass";
 const GRAPH_CLASS_NAME: &str = "SlimOverlay2GraphClass";
@@ -42,6 +42,7 @@ struct OverlayInstance {
     graph_hwnd: HWND,
     drives_hwnd: HWND,
     drive_hitboxes: Vec<(RECT, String)>,
+    last_drives_key: Option<(RECT, u8, u16, bool, usize)>,
     rect: RECT,
     hidden_by_hover: bool,
 }
@@ -54,7 +55,9 @@ struct AppState {
     cached_gpu_names: Vec<String>,
     cached_drives: Arc<Mutex<Vec<DriveInfo>>>,
     drives_polling: Arc<AtomicBool>,
+    drives_dirty: Arc<AtomicBool>,
     last_drives_poll: Instant,
+    hover_timer_active: bool,
     mutex: HANDLE,
     config: AppConfig,
     collector: TelemetryCollector,
@@ -411,6 +414,7 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
             graph_hwnd: null_mut(),
             drives_hwnd: null_mut(),
             drive_hitboxes: Vec::new(),
+            last_drives_key: None,
             rect: RECT::default(),
             hidden_by_hover: false,
         });
@@ -433,12 +437,29 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
             if ov.drives_hwnd.is_null() {
                 ov.drives_hwnd =
                     create_drives_window(state.hinstance, state.config.graph_always_on_top);
+                ov.last_drives_key = None;
             }
         } else if !ov.drives_hwnd.is_null() {
             DestroyWindow(ov.drives_hwnd);
             ov.drives_hwnd = null_mut();
             ov.drive_hitboxes.clear();
+            ov.last_drives_key = None;
         }
+    }
+}
+
+fn sync_hover_timer(state: &mut AppState) {
+    let want = state.config.visible && state.config.hide_on_hover;
+    if want && !state.hover_timer_active {
+        unsafe {
+            SetTimer(state.ctrl_hwnd, TIMER_HOVER, HOVER_POLL_MS, null());
+        }
+        state.hover_timer_active = true;
+    } else if !want && state.hover_timer_active {
+        unsafe {
+            KillTimer(state.ctrl_hwnd, TIMER_HOVER);
+        }
+        state.hover_timer_active = false;
     }
 }
 
@@ -504,13 +525,15 @@ fn trigger_drives_poll_async(state: &mut AppState) {
     state.last_drives_poll = Instant::now();
     let cache = Arc::clone(&state.cached_drives);
     let flag = Arc::clone(&state.drives_polling);
+    let dirty = Arc::clone(&state.drives_dirty);
     let ctrl_hwnd_raw = state.ctrl_hwnd as usize;
     std::thread::spawn(move || {
         // Phase 1: fast local/removable drives first (<1ms) so the bar appears immediately
         let local = sample_mounted_drives(false);
         if let Ok(mut guard) = cache.lock() {
-            if guard.is_empty() {
+            if guard.is_empty() && !local.is_empty() {
                 *guard = local;
+                dirty.store(true, Ordering::SeqCst);
                 unsafe {
                     PostMessageW(ctrl_hwnd_raw as HWND, WM_DRIVES_READY, 0, 0);
                 }
@@ -518,12 +541,22 @@ fn trigger_drives_poll_async(state: &mut AppState) {
         }
         // Phase 2: full list including mapped network drives (may take longer if offline)
         let all = sample_mounted_drives(true);
-        if let Ok(mut guard) = cache.lock() {
-            *guard = all;
-        }
+        let changed = if let Ok(mut guard) = cache.lock() {
+            if *guard != all {
+                *guard = all;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         flag.store(false, Ordering::SeqCst);
-        unsafe {
-            PostMessageW(ctrl_hwnd_raw as HWND, WM_DRIVES_READY, 0, 0);
+        if changed {
+            dirty.store(true, Ordering::SeqCst);
+            unsafe {
+                PostMessageW(ctrl_hwnd_raw as HWND, WM_DRIVES_READY, 0, 0);
+            }
         }
     });
 }
@@ -542,7 +575,10 @@ fn update_overlay(state: &mut AppState) {
         state.last_taskbar_enforce = Instant::now();
     }
 
-    state.cached_monitors = enumerate_monitors();
+    if state.cached_monitors.is_empty() {
+        state.cached_monitors = enumerate_monitors();
+    }
+    sync_hover_timer(state);
     if !state.config.visible {
         unsafe {
             sync_overlay_windows(state, 0);
@@ -569,6 +605,7 @@ fn update_overlay(state: &mut AppState) {
     {
         trigger_drives_poll_async(state);
     }
+    let drives_changed = state.drives_dirty.swap(false, Ordering::SeqCst);
     let drives_snapshot = if state.config.show_drives_bar {
         state
             .cached_drives
@@ -579,13 +616,19 @@ fn update_overlay(state: &mut AppState) {
         Vec::new()
     };
     for (ov, mon) in state.overlays.iter_mut().zip(targets.iter()) {
-        if let Some(rect) = state.renderer.render_to_monitor(
-            ov.hwnd,
-            mon,
-            &snap,
-            &state.config,
-            ov.hidden_by_hover,
-        ) {
+        // Skip rasterizing the top bar while it is hidden under the mouse cursor
+        let bar_rect = if ov.hidden_by_hover && ov.rect.right > ov.rect.left {
+            Some(ov.rect)
+        } else {
+            state.renderer.render_to_monitor(
+                ov.hwnd,
+                mon,
+                &snap,
+                &state.config,
+                ov.hidden_by_hover,
+            )
+        };
+        if let Some(rect) = bar_rect {
             ov.rect = rect;
             let mut anchor_rect = rect;
             if (state.config.show_graph || state.config.show_info_card) && !ov.graph_hwnd.is_null()
@@ -601,14 +644,27 @@ fn update_overlay(state: &mut AppState) {
                     anchor_rect = grect;
                 }
             }
-            if state.config.show_drives_bar && !ov.drives_hwnd.is_null() {
-                ov.drive_hitboxes = state.renderer.render_drives_to_monitor(
-                    ov.drives_hwnd,
-                    mon,
+            if state.config.show_drives_bar
+                && !ov.drives_hwnd.is_null()
+                && !drives_snapshot.is_empty()
+            {
+                let key = (
                     anchor_rect,
-                    &drives_snapshot,
-                    &state.config,
+                    state.config.opacity,
+                    state.config.ui_scale_pct,
+                    state.config.graph_always_on_top,
+                    drives_snapshot.len(),
                 );
+                if drives_changed || ov.last_drives_key != Some(key) {
+                    ov.drive_hitboxes = state.renderer.render_drives_to_monitor(
+                        ov.drives_hwnd,
+                        mon,
+                        anchor_rect,
+                        &drives_snapshot,
+                        &state.config,
+                    );
+                    ov.last_drives_key = Some(key);
+                }
             }
         }
     }
@@ -747,6 +803,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(state) = guard.as_mut() {
+                        state.cached_monitors = enumerate_monitors();
                         update_overlay(state);
                     }
                 }
@@ -951,6 +1008,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             CMD_TOGGLE_HIDE_ON_HOVER => {
                                 state.config.hide_on_hover = !state.config.hide_on_hover;
                                 state.config.save();
+                                sync_hover_timer(state);
                                 update_hover_state(state);
                             }
                             CMD_TOGGLE_TASKBAR_ICONS => {
@@ -1022,6 +1080,22 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             }
                             CMD_OPACITY_LOW => {
                                 state.config.opacity = 165;
+                                state.config.save();
+                                update_overlay(state);
+                            }
+                            CMD_SCALE_100
+                            | CMD_SCALE_125
+                            | CMD_SCALE_150
+                            | CMD_SCALE_175
+                            | CMD_SCALE_200 => {
+                                let pct = match cmd {
+                                    CMD_SCALE_125 => 125,
+                                    CMD_SCALE_150 => 150,
+                                    CMD_SCALE_175 => 175,
+                                    CMD_SCALE_200 => 200,
+                                    _ => 100,
+                                };
+                                state.config.ui_scale_pct = pct;
                                 state.config.save();
                                 update_overlay(state);
                             }
@@ -1319,11 +1393,13 @@ fn main() {
                 hinstance,
                 ctrl_hwnd,
                 overlays: Vec::new(),
-                cached_monitors: Vec::new(),
+                cached_monitors: enumerate_monitors(),
                 cached_gpu_names: Vec::new(),
                 cached_drives: Arc::new(Mutex::new(Vec::new())),
                 drives_polling: Arc::new(AtomicBool::new(false)),
+                drives_dirty: Arc::new(AtomicBool::new(false)),
                 last_drives_poll: Instant::now() - Duration::from_secs(10),
+                hover_timer_active: false,
                 mutex,
                 config,
                 collector,
@@ -1340,7 +1416,8 @@ fn main() {
         });
 
         SetTimer(ctrl_hwnd, TIMER_UPDATE, refresh_ms, null());
-        SetTimer(ctrl_hwnd, TIMER_HOVER, HOVER_POLL_MS, null());
+        // Trim unused startup pages from working set to keep memory footprint minimal
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

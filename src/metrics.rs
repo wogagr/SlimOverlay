@@ -42,7 +42,7 @@ pub struct TelemetrySnapshot {
     pub disk_total_bps: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriveInfo {
     pub letter: char,
     pub root: String,
@@ -998,35 +998,47 @@ fn read_afterburner_cpu_temp() -> Option<f32> {
 
 struct NetTracker {
     prev: HashMap<u32, (u32, u32)>,
+    cur: HashMap<u32, (u32, u32)>,
+    buf: Vec<u8>,
     last_time: Instant,
 }
 
 impl NetTracker {
     fn new() -> Self {
         let mut t = Self {
-            prev: HashMap::new(),
+            prev: HashMap::with_capacity(8),
+            cur: HashMap::with_capacity(8),
+            buf: Vec::new(),
             last_time: Instant::now(),
         };
-        t.prev = Self::snapshot_interfaces();
+        t.snapshot_into_cur();
+        std::mem::swap(&mut t.prev, &mut t.cur);
         t
     }
 
-    fn snapshot_interfaces() -> HashMap<u32, (u32, u32)> {
-        let mut map = HashMap::new();
+    fn snapshot_into_cur(&mut self) {
+        self.cur.clear();
         unsafe {
-            let mut size: ULONG = 0;
-            let status = GetIfTable(null_mut(), &mut size, 0);
-            if status != ERROR_INSUFFICIENT_BUFFER || size < 4 {
-                return map;
+            let mut size: ULONG = self.buf.len() as ULONG;
+            let mut status = if size >= 4 {
+                GetIfTable(self.buf.as_mut_ptr() as *mut c_void, &mut size, 0)
+            } else {
+                ERROR_INSUFFICIENT_BUFFER
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                if size < 4 {
+                    return;
+                }
+                self.buf.resize(size as usize + 1024, 0);
+                let mut buf_size = self.buf.len() as ULONG;
+                status = GetIfTable(self.buf.as_mut_ptr() as *mut c_void, &mut buf_size, 0);
             }
-            let mut buf = vec![0u8; size as usize + 1024];
-            let mut buf_size = buf.len() as ULONG;
-            if GetIfTable(buf.as_mut_ptr() as *mut c_void, &mut buf_size, 0) != 0 {
-                return map;
+            if status != 0 || self.buf.len() < 4 {
+                return;
             }
-            let num_entries = *(buf.as_ptr() as *const DWORD) as usize;
-            let rows_ptr = buf.as_ptr().add(4) as *const MIB_IFROW;
-            let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_IFROW>();
+            let num_entries = *(self.buf.as_ptr() as *const DWORD) as usize;
+            let rows_ptr = self.buf.as_ptr().add(4) as *const MIB_IFROW;
+            let max_rows = (self.buf.len().saturating_sub(4)) / size_of::<MIB_IFROW>();
             let count = num_entries.min(max_rows);
 
             for i in 0..count {
@@ -1052,28 +1064,28 @@ impl NetTracker {
                     {
                         continue;
                     }
-                    map.insert(row.dwIndex, (row.dwInOctets, row.dwOutOctets));
+                    self.cur
+                        .insert(row.dwIndex, (row.dwInOctets, row.dwOutOctets));
                 }
             }
         }
-        map
     }
 
     fn sample_bps(&mut self) -> (f64, f64) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_time).as_secs_f64();
-        let cur = Self::snapshot_interfaces();
+        self.snapshot_into_cur();
         let mut rx_bytes: u64 = 0;
         let mut tx_bytes: u64 = 0;
 
         if dt > 0.05 {
-            for (&idx, &(in_oct, out_oct)) in &cur {
+            for (&idx, &(in_oct, out_oct)) in &self.cur {
                 if let Some(&(prev_in, prev_out)) = self.prev.get(&idx) {
                     rx_bytes = rx_bytes.saturating_add(in_oct.wrapping_sub(prev_in) as u64);
                     tx_bytes = tx_bytes.saturating_add(out_oct.wrapping_sub(prev_out) as u64);
                 }
             }
-            self.prev = cur;
+            std::mem::swap(&mut self.prev, &mut self.cur);
             self.last_time = now;
             (rx_bytes as f64 / dt, tx_bytes as f64 / dt)
         } else {
@@ -1170,11 +1182,19 @@ impl TelemetryCollector {
         }
 
         let nvml = unsafe { NvmlBackend::try_init() };
-        let pdh = unsafe { PdhBackend::try_init(nvml.is_none()) };
         let (pawnio, pawnio_needs_admin) = match PawnIoCpuTemp::try_init() {
             Ok(p) => (Some(p), false),
             Err(PawnIoInitError::NeedsAdmin) => (None, true),
             Err(_) => (None, false),
+        };
+        // Only initialize heavy Windows PDH counters if NVML or PawnIO isn't available;
+        // NetTracker (iphlpapi) and DiskIoTracker (ntdll) already handle Net/Disk directly
+        // with near-zero CPU and memory.
+        let need_pdh = nvml.is_none() || pawnio.is_none();
+        let pdh = if need_pdh {
+            unsafe { PdhBackend::try_init(nvml.is_none()) }
+        } else {
+            None
         };
 
         Self {

@@ -181,7 +181,7 @@ pub struct SIZE {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RECT {
     pub left: LONG,
     pub top: LONG,
@@ -821,6 +821,12 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn SetProcessWorkingSetSize(
+        hProcess: HANDLE,
+        dwMinimumWorkingSetSize: usize,
+        dwMaximumWorkingSetSize: usize,
+    ) -> BOOL;
     pub fn GetLogicalDrives() -> DWORD;
     pub fn GetDriveTypeW(lpRootPathName: *const u16) -> UINT;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -88,10 +88,94 @@ struct Group {
     bar_pct: Option<f32>,
 }
 
+struct CachedSurface {
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl CachedSurface {
+    fn new() -> Self {
+        Self {
+            mem_dc: null_mut(),
+            dib: null_mut(),
+            old_bmp: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    unsafe fn ensure(&mut self, screen_dc: HDC, width: i32, height: i32) -> Option<HDC> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        if !self.mem_dc.is_null() && !self.dib.is_null() && self.width == width && self.height == height {
+            return Some(self.mem_dc);
+        }
+        self.release_dib();
+        if self.mem_dc.is_null() {
+            self.mem_dc = CreateCompatibleDC(screen_dc);
+            if self.mem_dc.is_null() {
+                return None;
+            }
+        }
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if dib.is_null() {
+            return None;
+        }
+        self.old_bmp = SelectObject(self.mem_dc, dib);
+        self.dib = dib;
+        self.width = width;
+        self.height = height;
+        Some(self.mem_dc)
+    }
+
+    unsafe fn release_dib(&mut self) {
+        if !self.dib.is_null() {
+            if !self.mem_dc.is_null() && !self.old_bmp.is_null() {
+                SelectObject(self.mem_dc, self.old_bmp);
+            }
+            DeleteObject(self.dib);
+            self.dib = null_mut();
+            self.old_bmp = null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+    }
+}
+
+impl Drop for CachedSurface {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_dib();
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+                self.mem_dc = null_mut();
+            }
+        }
+    }
+}
+
 pub struct OverlayRenderer {
     gdip_token: usize,
     font_family: *mut GpFontFamily,
     string_format: *mut GpStringFormat,
+    measure_dc: HDC,
+    bar_surface: CachedSurface,
+    graph_surface: CachedSurface,
+    drives_surface: CachedSurface,
+    font_cache: HashMap<(u16, bool), *mut GpFont>,
 }
 
 impl OverlayRenderer {
@@ -136,16 +220,45 @@ impl OverlayRenderer {
                 }
             }
 
+            let screen_dc = GetDC(null_mut());
+            let measure_dc = CreateCompatibleDC(screen_dc);
+            ReleaseDC(null_mut(), screen_dc);
+
             Ok(Self {
                 gdip_token: token,
                 font_family,
                 string_format,
+                measure_dc,
+                bar_surface: CachedSurface::new(),
+                graph_surface: CachedSurface::new(),
+                drives_surface: CachedSurface::new(),
+                font_cache: HashMap::with_capacity(8),
             })
         }
     }
 
+    unsafe fn get_font(&mut self, size: f32, bold: bool) -> *mut GpFont {
+        let key = ((size * 10.0).round().clamp(10.0, 2000.0) as u16, bold);
+        if let Some(&f) = self.font_cache.get(&key) {
+            return f;
+        }
+        let mut font = null_mut();
+        let style = if bold { FontStyleBold } else { FontStyleRegular };
+        GdipCreateFont(self.font_family, size, style, UnitPixel, &mut font);
+        if !font.is_null() {
+            if self.font_cache.len() > 24 {
+                for &old in self.font_cache.values() {
+                    GdipDeleteFont(old);
+                }
+                self.font_cache.clear();
+            }
+            self.font_cache.insert(key, font);
+        }
+        font
+    }
+
     pub fn render_to_monitor(
-        &self,
+        &mut self,
         hwnd: HWND,
         monitor: &DisplayMonitor,
         snap: &TelemetrySnapshot,
@@ -154,51 +267,38 @@ impl OverlayRenderer {
     ) -> Option<RECT> {
         unsafe {
             let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
-            let scale = dpi as f32 / 96.0;
+            let dpi_scale = dpi as f32 / 96.0;
+            let user_scale = (cfg.ui_scale_pct.clamp(75, 250) as f32) / 100.0;
+            let scale = dpi_scale * user_scale;
 
             let groups = build_groups(snap, cfg);
 
-            // Title bar height calculation (ensure our pill is strictly <= title bar height)
+            // Title bar height calculation: cap to title bar at 100% scale,
+            // allow growing larger freely when the user chooses a higher scale.
             let caption_h = GetSystemMetrics(SM_CYCAPTION)
                 + GetSystemMetrics(SM_CYFRAME)
                 + GetSystemMetrics(SM_CXPADDEDBORDER);
             let titlebar_h = if caption_h > 16 {
                 caption_h as f32
             } else {
-                30.0 * scale
+                30.0 * dpi_scale
             };
-            let pill_h = (24.0 * scale).min((titlebar_h - 3.0 * scale).max(18.0 * scale));
+            let pill_h = if cfg.ui_scale_pct == 100 {
+                (24.0 * dpi_scale).min((titlebar_h - 3.0 * dpi_scale).max(18.0 * dpi_scale))
+            } else {
+                (24.0 * scale).max(16.0 * dpi_scale)
+            };
             let height = pill_h.round() as i32;
 
             let font_size = (11.5 * scale).min(pill_h * 0.56);
-            let mut font_reg = null_mut();
-            let mut font_bold = null_mut();
-            GdipCreateFont(
-                self.font_family,
-                font_size,
-                FontStyleRegular,
-                UnitPixel,
-                &mut font_reg,
-            );
-            GdipCreateFont(
-                self.font_family,
-                font_size,
-                FontStyleBold,
-                UnitPixel,
-                &mut font_bold,
-            );
+            let font_reg = self.get_font(font_size, false);
+            let font_bold = self.get_font(font_size, true);
             if font_reg.is_null() || font_bold.is_null() {
-                if !font_reg.is_null() {
-                    GdipDeleteFont(font_reg);
-                }
-                if !font_bold.is_null() {
-                    GdipDeleteFont(font_bold);
-                }
                 return None;
             }
 
             let screen_dc = GetDC(null_mut());
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = self.measure_dc;
 
             // Measure fixed slot widths from constant max-width templates so the pill never resizes
             let pad_x = 10.0 * scale;
@@ -271,38 +371,14 @@ impl OverlayRenderer {
             }
 
             let width = total_w.ceil() as i32;
-            if width <= 0 || height <= 0 {
-                GdipDeleteFont(font_reg);
-                GdipDeleteFont(font_bold);
-                DeleteDC(mem_dc);
+            let Some(draw_dc) = self.bar_surface.ensure(screen_dc, width, height) else {
                 ReleaseDC(null_mut(), screen_dc);
                 return None;
-            }
-
-            // Create 32-bit top-down premultiplied ARGB DIB section
-            let mut bmi: BITMAPINFO = zeroed();
-            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height; // top-down
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dib.is_null() {
-                GdipDeleteFont(font_reg);
-                GdipDeleteFont(font_bold);
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return None;
-            }
-
-            let old_bmp = SelectObject(mem_dc, dib);
+            };
 
             // Render with GDI+
             let mut g = null_mut();
-            if GdipCreateFromHDC(mem_dc, &mut g) == 0 && !g.is_null() {
+            if GdipCreateFromHDC(draw_dc, &mut g) == 0 && !g.is_null() {
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x0000_0000);
@@ -397,10 +473,13 @@ impl OverlayRenderer {
             // Position at top-right of the target monitor, avoiding Min/Max/Close buttons
             let mon_right = monitor.rect.right;
             let mon_top = monitor.rect.top;
-            let right_offset = (cfg.right_offset_px as f32 * scale).round() as i32;
+            let right_offset = (cfg.right_offset_px as f32 * dpi_scale).round() as i32;
             let pos_x = (mon_right - right_offset - width).max(monitor.rect.left);
-            let pos_y = mon_top
-                + (((titlebar_h - height as f32) * 0.5).max(2.0 * scale)).round() as i32;
+            let pos_y = if (height as f32) <= titlebar_h {
+                mon_top + (((titlebar_h - height as f32) * 0.5).max(2.0 * dpi_scale)).round() as i32
+            } else {
+                mon_top + (3.0 * dpi_scale).round() as i32
+            };
 
             let dst_pt = POINT { x: pos_x, y: pos_y };
             let win_sz = SIZE {
@@ -420,7 +499,7 @@ impl OverlayRenderer {
                 screen_dc,
                 &dst_pt,
                 &win_sz,
-                mem_dc,
+                draw_dc,
                 &src_pt,
                 0,
                 &blend,
@@ -440,11 +519,6 @@ impl OverlayRenderer {
                 );
             }
 
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            GdipDeleteFont(font_reg);
-            GdipDeleteFont(font_bold);
-            DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
 
             Some(RECT {
@@ -457,7 +531,7 @@ impl OverlayRenderer {
     }
 
     pub fn render_graph_to_monitor(
-        &self,
+        &mut self,
         hwnd: HWND,
         monitor: &DisplayMonitor,
         overlay_rect: RECT,
@@ -467,7 +541,7 @@ impl OverlayRenderer {
     ) -> Option<RECT> {
         unsafe {
             let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
-            let scale = dpi as f32 / 96.0;
+            let scale = (dpi as f32 / 96.0) * (cfg.ui_scale_pct.clamp(75, 250) as f32 / 100.0);
 
             let ov_w = overlay_rect.right - overlay_rect.left;
             let has_row1 = cfg.show_graph
@@ -507,54 +581,17 @@ impl OverlayRenderer {
             }
 
             let font_size = (9.5 * scale).max(8.0);
-            let mut font_reg = null_mut();
-            let mut font_bold = null_mut();
-            GdipCreateFont(
-                self.font_family,
-                font_size,
-                FontStyleRegular,
-                UnitPixel,
-                &mut font_reg,
-            );
-            GdipCreateFont(
-                self.font_family,
-                font_size,
-                FontStyleBold,
-                UnitPixel,
-                &mut font_bold,
-            );
+            let font_reg = self.get_font(font_size, false);
+            let font_bold = self.get_font(font_size, true);
             if font_reg.is_null() || font_bold.is_null() {
-                if !font_reg.is_null() {
-                    GdipDeleteFont(font_reg);
-                }
-                if !font_bold.is_null() {
-                    GdipDeleteFont(font_bold);
-                }
                 return None;
             }
 
             let screen_dc = GetDC(null_mut());
-            let mem_dc = CreateCompatibleDC(screen_dc);
-
-            let mut bmi: BITMAPINFO = zeroed();
-            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dib.is_null() {
-                GdipDeleteFont(font_reg);
-                GdipDeleteFont(font_bold);
-                DeleteDC(mem_dc);
+            let Some(mem_dc) = self.graph_surface.ensure(screen_dc, width, height) else {
                 ReleaseDC(null_mut(), screen_dc);
                 return None;
-            }
-
-            let old_bmp = SelectObject(mem_dc, dib);
+            };
 
             let mut g = null_mut();
             if GdipCreateFromHDC(mem_dc, &mut g) == 0 && !g.is_null() {
@@ -1245,11 +1282,6 @@ impl OverlayRenderer {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
 
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            GdipDeleteFont(font_reg);
-            GdipDeleteFont(font_bold);
-            DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
 
             Some(RECT {
@@ -1262,7 +1294,7 @@ impl OverlayRenderer {
     }
 
     pub fn render_drives_to_monitor(
-        &self,
+        &mut self,
         hwnd: HWND,
         monitor: &DisplayMonitor,
         anchor_rect: RECT,
@@ -1276,38 +1308,18 @@ impl OverlayRenderer {
 
         unsafe {
             let dpi = if monitor.dpi == 0 { 96 } else { monitor.dpi };
-            let scale = dpi as f32 / 96.0;
+            let scale = (dpi as f32 / 96.0) * (cfg.ui_scale_pct.clamp(75, 250) as f32 / 100.0);
 
             let font_bold_sz = (10.0 * scale).max(8.5);
             let font_sub_sz = (8.8 * scale).max(7.5);
-            let mut font_bold = null_mut();
-            let mut font_sub = null_mut();
-            GdipCreateFont(
-                self.font_family,
-                font_bold_sz,
-                FontStyleBold,
-                UnitPixel,
-                &mut font_bold,
-            );
-            GdipCreateFont(
-                self.font_family,
-                font_sub_sz,
-                FontStyleRegular,
-                UnitPixel,
-                &mut font_sub,
-            );
+            let font_bold = self.get_font(font_bold_sz, true);
+            let font_sub = self.get_font(font_sub_sz, false);
             if font_bold.is_null() || font_sub.is_null() {
-                if !font_bold.is_null() {
-                    GdipDeleteFont(font_bold);
-                }
-                if !font_sub.is_null() {
-                    GdipDeleteFont(font_sub);
-                }
                 return hitboxes;
             }
 
             let screen_dc = GetDC(null_mut());
-            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mem_dc = self.measure_dc;
 
             let pad_x = 10.0 * scale;
             let pie_sz = 26.0 * scale;
@@ -1377,36 +1389,13 @@ impl OverlayRenderer {
             let mon_w = monitor.rect.right - monitor.rect.left;
             let width = (content_w.ceil() as i32).max(anchor_w).min(mon_w);
             let height = (42.0 * scale).round() as i32;
-            if width <= 0 || height <= 0 {
-                GdipDeleteFont(font_bold);
-                GdipDeleteFont(font_sub);
-                DeleteDC(mem_dc);
+            let Some(draw_dc) = self.drives_surface.ensure(screen_dc, width, height) else {
                 ReleaseDC(null_mut(), screen_dc);
                 return hitboxes;
-            }
-
-            let mut bmi: BITMAPINFO = zeroed();
-            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dib.is_null() {
-                GdipDeleteFont(font_bold);
-                GdipDeleteFont(font_sub);
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return hitboxes;
-            }
-
-            let old_bmp = SelectObject(mem_dc, dib);
+            };
 
             let mut g = null_mut();
-            if GdipCreateFromHDC(mem_dc, &mut g) == 0 && !g.is_null() {
+            if GdipCreateFromHDC(draw_dc, &mut g) == 0 && !g.is_null() {
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
                 GdipGraphicsClear(g, 0x0000_0000);
@@ -1598,7 +1587,7 @@ impl OverlayRenderer {
                 screen_dc,
                 &dst_pt,
                 &win_sz,
-                mem_dc,
+                draw_dc,
                 &src_pt,
                 0,
                 &blend,
@@ -1620,11 +1609,6 @@ impl OverlayRenderer {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
 
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            GdipDeleteFont(font_bold);
-            GdipDeleteFont(font_sub);
-            DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
         }
 
@@ -1635,6 +1619,14 @@ impl OverlayRenderer {
 impl Drop for OverlayRenderer {
     fn drop(&mut self) {
         unsafe {
+            for &font in self.font_cache.values() {
+                GdipDeleteFont(font);
+            }
+            self.font_cache.clear();
+            if !self.measure_dc.is_null() {
+                DeleteDC(self.measure_dc);
+                self.measure_dc = null_mut();
+            }
             if !self.string_format.is_null() {
                 GdipDeleteStringFormat(self.string_format);
             }

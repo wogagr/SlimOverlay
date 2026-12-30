@@ -45,6 +45,11 @@ pub const CMD_OFFSET_CUSTOM: usize = 2025;
 pub const CMD_OPACITY_HIGH: usize = 2020;
 pub const CMD_OPACITY_MED: usize = 2021;
 pub const CMD_OPACITY_LOW: usize = 2022;
+pub const CMD_SCALE_100: usize = 2026;
+pub const CMD_SCALE_125: usize = 2027;
+pub const CMD_SCALE_150: usize = 2028;
+pub const CMD_SCALE_175: usize = 2029;
+pub const CMD_SCALE_200: usize = 2033;
 pub const CMD_RATE_500: usize = 2030;
 pub const CMD_RATE_1000: usize = 2031;
 pub const CMD_RATE_2000: usize = 2032;
@@ -145,7 +150,7 @@ impl TrayIcon {
                 .map_or_else(|| "--".to_string(), |t| format!("{:.0}°C", t));
             format!("GPU {} ({}, {})", gpu_u, gpu_t, snap.gpu_source)
         };
-        self.last_tip = format!(
+        let new_tip = format!(
             "Slim Overlay 2\nCPU {:.0}% ({}, {}) | RAM {:.1}/{:.0}G\n{}",
             snap.cpu_usage_pct,
             cpu_t,
@@ -156,9 +161,14 @@ impl TrayIcon {
         );
 
         if !self.added {
+            self.last_tip = new_tip;
             self.ensure_added();
             return;
         }
+        if new_tip == self.last_tip {
+            return;
+        }
+        self.last_tip = new_tip;
 
         let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
@@ -384,6 +394,21 @@ pub fn show_tray_context_menu(
         add_item(op_menu, CMD_OPACITY_LOW, "65% (Subtle)", cfg.opacity < 190);
         let op_label = to_wide("Opacity");
         AppendMenuW(menu, MF_POPUP, op_menu as usize, op_label.as_ptr());
+
+        // Scale submenu
+        let scale_menu = CreatePopupMenu();
+        add_item(
+            scale_menu,
+            CMD_SCALE_100,
+            "100% (Title Bar Fit)",
+            cfg.ui_scale_pct == 100,
+        );
+        add_item(scale_menu, CMD_SCALE_125, "125%", cfg.ui_scale_pct == 125);
+        add_item(scale_menu, CMD_SCALE_150, "150%", cfg.ui_scale_pct == 150);
+        add_item(scale_menu, CMD_SCALE_175, "175%", cfg.ui_scale_pct == 175);
+        add_item(scale_menu, CMD_SCALE_200, "200%", cfg.ui_scale_pct == 200);
+        let scale_label = to_wide("Scale");
+        AppendMenuW(menu, MF_POPUP, scale_menu as usize, scale_label.as_ptr());
 
         // Refresh Rate submenu
         let rate_menu = CreatePopupMenu();
