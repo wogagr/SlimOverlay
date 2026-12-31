@@ -387,6 +387,31 @@ pub struct PDH_FMT_COUNTERVALUE_ITEM_W {
     pub FmtValue: PDH_FMT_COUNTERVALUE,
 }
 
+pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: DWORD = 0x0000_0100;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[repr(C)]
+pub struct MEMORY_BASIC_INFORMATION {
+    pub BaseAddress: *mut c_void,
+    pub AllocationBase: *mut c_void,
+    pub AllocationProtect: DWORD,
+    #[cfg(target_pointer_width = "64")]
+    pub PartitionId: WORD,
+    pub RegionSize: usize,
+    pub State: DWORD,
+    pub Protect: DWORD,
+    pub Type: DWORD,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HMODULE;
@@ -397,6 +422,11 @@ extern "system" {
     ) -> BOOL;
     pub fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL;
     pub fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
+    pub fn LoadLibraryExW(
+        lpLibFileName: *const u16,
+        hFile: HANDLE,
+        dwFlags: DWORD,
+    ) -> HMODULE;
     pub fn FreeLibrary(hLibModule: HMODULE) -> BOOL;
     pub fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *const c_void;
     pub fn OpenFileMappingW(dwDesiredAccess: DWORD, bInheritHandle: BOOL, lpName: *const u16) -> HANDLE;
@@ -408,7 +438,14 @@ extern "system" {
         dwNumberOfBytesToMap: usize,
     ) -> *const c_void;
     pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> BOOL;
+    pub fn VirtualQuery(
+        lpAddress: *const c_void,
+        lpBuffer: *mut MEMORY_BASIC_INFORMATION,
+        dwLength: usize,
+    ) -> usize;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn GetProcessHeap() -> HANDLE;
+    pub fn HeapAlloc(hHeap: HANDLE, dwFlags: DWORD, dwBytes: usize) -> *mut c_void;
     pub fn CreateMutexW(
         lpMutexAttributes: *const c_void,
         bInitialOwner: BOOL,
@@ -812,11 +849,28 @@ extern "system" {
     pub fn SetFocus(hWnd: HWND) -> HWND;
     pub fn IsDialogMessageW(hDlg: HWND, lpMsg: *const MSG) -> BOOL;
     pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
+    pub fn IsWindow(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
 extern "system" {
     pub fn GetStockObject(i: INT) -> HGDIOBJ;
+    pub fn CreateFontW(
+        cHeight: INT,
+        cWidth: INT,
+        cEscapement: INT,
+        cOrientation: INT,
+        cWeight: INT,
+        bItalic: DWORD,
+        bUnderline: DWORD,
+        bStrikeOut: DWORD,
+        iCharSet: DWORD,
+        iOutPrecision: DWORD,
+        iClipPrecision: DWORD,
+        iQuality: DWORD,
+        iPitchAndFamily: DWORD,
+        pszFaceName: *const u16,
+    ) -> HGDIOBJ;
 }
 
 #[link(name = "kernel32")]
@@ -947,6 +1001,26 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Loads a system DLL strictly from System32 (never from the executable directory or CWD).
+pub unsafe fn load_system_dll(name: &str) -> HMODULE {
+    let w = to_wide(name);
+    LoadLibraryExW(
+        w.as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
+}
+
+/// Loads a DLL from an explicit absolute path, searching only its own directory and System32.
+pub unsafe fn load_dll_from_path(abs_path: &str) -> HMODULE {
+    let w = to_wide(abs_path);
+    LoadLibraryExW(
+        w.as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
 }
 
 pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> ARGB {

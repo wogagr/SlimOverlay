@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Slim Overlay 2 — standalone portable Windows hardware overlay & system utility"
 
+[[bin]]
+name = "SlimOverlay"
+path = "src/main.rs"
+
 [profile.release]
 opt-level = "z"
 lto = true

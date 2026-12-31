@@ -4,7 +4,7 @@ use std::ptr::null;
 use crate::config::{AppConfig, GpuSelection, MonitorSelection, PowerDisplayMode};
 use crate::metrics::TelemetrySnapshot;
 use crate::monitors::{is_monitor_active, DisplayMonitor};
-use crate::rgb::RgbPreset;
+use crate::rgb::{RgbPreset, RgbSupport};
 use crate::win32::*;
 
 pub const WM_TRAY_ICON: UINT = WM_APP + 1;
@@ -192,7 +192,7 @@ pub fn show_tray_context_menu(
     gpu_names: &[String],
     needs_admin_for_cpu_temp: bool,
     autostart_enabled: bool,
-    rgb_supported: bool,
+    rgb_support: RgbSupport,
     rgb_hint: Option<&str>,
 ) {
     unsafe {
@@ -429,66 +429,73 @@ pub fn show_tray_context_menu(
         AppendMenuW(menu, MF_POPUP, rate_menu as usize, rate_label.as_ptr());
 
         // RGB Lighting submenu (disabled if no compatible native RGB hardware is detected)
-        if rgb_supported {
-            let rgb_menu = CreatePopupMenu();
-            add_item(
-                rgb_menu,
-                CMD_RGB_OFF,
-                "Off",
-                cfg.rgb_preset == Some(RgbPreset::Off),
-            );
-            add_item(
-                rgb_menu,
-                CMD_RGB_RED,
-                "Red",
-                cfg.rgb_preset == Some(RgbPreset::Red),
-            );
-            add_item(
-                rgb_menu,
-                CMD_RGB_GREEN,
-                "Green",
-                cfg.rgb_preset == Some(RgbPreset::Green),
-            );
-            add_item(
-                rgb_menu,
-                CMD_RGB_BLUE,
-                "Blue",
-                cfg.rgb_preset == Some(RgbPreset::Blue),
-            );
-            AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
-            add_item(
-                rgb_menu,
-                CMD_RGB_BRIGHT_20,
-                "Brightness: 20%",
-                cfg.rgb_brightness <= 30,
-            );
-            add_item(
-                rgb_menu,
-                CMD_RGB_BRIGHT_50,
-                "Brightness: 50%",
-                cfg.rgb_brightness > 30 && cfg.rgb_brightness <= 75,
-            );
-            add_item(
-                rgb_menu,
-                CMD_RGB_BRIGHT_100,
-                "Brightness: 100%",
-                cfg.rgb_brightness > 75,
-            );
-            if cfg.rgb_preset.is_some() {
+        match rgb_support {
+            RgbSupport::Supported => {
+                let rgb_menu = CreatePopupMenu();
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_OFF,
+                    "Off",
+                    cfg.rgb_preset == Some(RgbPreset::Off),
+                );
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_RED,
+                    "Red",
+                    cfg.rgb_preset == Some(RgbPreset::Red),
+                );
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_GREEN,
+                    "Green",
+                    cfg.rgb_preset == Some(RgbPreset::Green),
+                );
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_BLUE,
+                    "Blue",
+                    cfg.rgb_preset == Some(RgbPreset::Blue),
+                );
                 AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
-                add_item(rgb_menu, CMD_RGB_REAPPLY, "Re-apply Current", false);
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_BRIGHT_20,
+                    "Brightness: 20%",
+                    cfg.rgb_brightness <= 30,
+                );
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_BRIGHT_50,
+                    "Brightness: 50%",
+                    cfg.rgb_brightness > 30 && cfg.rgb_brightness <= 75,
+                );
+                add_item(
+                    rgb_menu,
+                    CMD_RGB_BRIGHT_100,
+                    "Brightness: 100%",
+                    cfg.rgb_brightness > 75,
+                );
+                if cfg.rgb_preset.is_some() {
+                    AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
+                    add_item(rgb_menu, CMD_RGB_REAPPLY, "Re-apply Current", false);
+                }
+                if let Some(hint) = rgb_hint {
+                    AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
+                    let label = format!("{} (Click to copy)", hint);
+                    let w_hint = to_wide(&label);
+                    AppendMenuW(rgb_menu, MF_STRING, CMD_RGB_COPY_STATUS, w_hint.as_ptr());
+                }
+                let rgb_label = to_wide("RGB Lighting");
+                AppendMenuW(menu, MF_POPUP, rgb_menu as usize, rgb_label.as_ptr());
             }
-            if let Some(hint) = rgb_hint {
-                AppendMenuW(rgb_menu, MF_SEPARATOR, 0, null());
-                let label = format!("{} (Click to copy)", hint);
-                let w_hint = to_wide(&label);
-                AppendMenuW(rgb_menu, MF_STRING, CMD_RGB_COPY_STATUS, w_hint.as_ptr());
+            RgbSupport::NeedsAdmin => {
+                let rgb_label = to_wide("RGB Lighting (Run as Admin for RAM)");
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, rgb_label.as_ptr());
             }
-            let rgb_label = to_wide("RGB Lighting");
-            AppendMenuW(menu, MF_POPUP, rgb_menu as usize, rgb_label.as_ptr());
-        } else {
-            let rgb_label = to_wide("RGB Lighting (Incompatible Hardware)");
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, rgb_label.as_ptr());
+            RgbSupport::Unsupported => {
+                let rgb_label = to_wide("RGB Lighting (Incompatible Hardware)");
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, rgb_label.as_ptr());
+            }
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());

@@ -161,3 +161,86 @@ pub fn toggle_monitor(all: &[DisplayMonitor], sel: &MonitorSelection, device_nam
         MonitorSelection::Custom(current)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_monitors() -> Vec<DisplayMonitor> {
+        vec![
+            DisplayMonitor {
+                device_name: "\\\\.\\DISPLAY1".to_string(),
+                rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1440,
+                },
+                is_primary: true,
+                dpi: 96,
+            },
+            DisplayMonitor {
+                device_name: "\\\\.\\DISPLAY2".to_string(),
+                rect: RECT {
+                    left: 2560,
+                    top: 0,
+                    right: 4480,
+                    bottom: 1080,
+                },
+                is_primary: false,
+                dpi: 144,
+            },
+        ]
+    }
+
+    #[test]
+    fn active_monitors_selection_and_fallback() {
+        let mons = sample_monitors();
+
+        let prim = active_monitors(&mons, &MonitorSelection::Primary);
+        assert_eq!(prim.len(), 1);
+        assert!(prim[0].is_primary);
+
+        let all = active_monitors(&mons, &MonitorSelection::All);
+        assert_eq!(all.len(), 2);
+
+        let custom = active_monitors(
+            &mons,
+            &MonitorSelection::Custom(vec!["\\\\.\\DISPLAY2".to_string()]),
+        );
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].device_name, "\\\\.\\DISPLAY2");
+
+        // Disconnected saved monitor falls back to primary
+        let fallback = active_monitors(
+            &mons,
+            &MonitorSelection::Custom(vec!["\\\\.\\DISPLAY9".to_string()]),
+        );
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].is_primary);
+    }
+
+    #[test]
+    fn toggle_monitor_transitions_and_preserves_last_active() {
+        let mons = sample_monitors();
+
+        // Primary -> enable DISPLAY2 -> All
+        let sel = toggle_monitor(&mons, &MonitorSelection::Primary, "\\\\.\\DISPLAY2");
+        assert_eq!(sel, MonitorSelection::All);
+
+        // All -> disable DISPLAY1 -> Custom([DISPLAY2])
+        let sel = toggle_monitor(&mons, &sel, "\\\\.\\DISPLAY1");
+        assert_eq!(
+            sel,
+            MonitorSelection::Custom(vec!["\\\\.\\DISPLAY2".to_string()])
+        );
+
+        // Cannot disable the last remaining active monitor
+        let sel_unchanged = toggle_monitor(&mons, &sel, "\\\\.\\DISPLAY2");
+        assert_eq!(sel_unchanged, sel);
+
+        // All -> disable DISPLAY2 -> Primary
+        let back_to_primary = toggle_monitor(&mons, &MonitorSelection::All, "\\\\.\\DISPLAY2");
+        assert_eq!(back_to_primary, MonitorSelection::Primary);
+    }
+}

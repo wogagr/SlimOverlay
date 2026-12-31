@@ -1,11 +1,12 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::pawnio::load_pawnio_dll;
 use crate::win32::*;
 
 const SMBUS_PIIX4_BIN: &[u8] = include_bytes!("../assets/pawnio/SmbusPIIX4.bin");
@@ -58,13 +59,20 @@ impl RgbPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RgbSupport {
+    Unsupported,
+    NeedsAdmin,
+    Supported,
+}
+
 #[derive(Debug, Clone)]
 pub struct RgbController {
     apply_lock: Arc<Mutex<()>>,
     generation: Arc<AtomicU64>,
     last_status: Arc<Mutex<Option<String>>>,
     cached_ram_slots: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
-    supported: Arc<AtomicBool>,
+    support_state: Arc<AtomicU8>,
 }
 
 impl RgbController {
@@ -74,27 +82,41 @@ impl RgbController {
             generation: Arc::new(AtomicU64::new(0)),
             last_status: Arc::new(Mutex::new(None)),
             cached_ram_slots: Arc::new(Mutex::new(None)),
-            supported: Arc::new(AtomicBool::new(false)),
+            support_state: Arc::new(AtomicU8::new(0)),
         };
         ctrl.probe_hardware_async();
         ctrl
     }
 
+    pub fn support_state(&self) -> RgbSupport {
+        match self.support_state.load(Ordering::Relaxed) {
+            2 => RgbSupport::Supported,
+            1 => RgbSupport::NeedsAdmin,
+            _ => RgbSupport::Unsupported,
+        }
+    }
+
     pub fn is_supported(&self) -> bool {
-        self.supported.load(Ordering::Relaxed)
+        self.support_state() == RgbSupport::Supported
     }
 
     /// Runs a read-only probe on a background thread at startup to detect whether
     /// any supported native RGB hardware (Gigabyte IT5711 MB, ASUS ENE GPU, or
     /// Kingston FURY DDR5 RAM) is present on this machine.
     fn probe_hardware_async(&self) {
-        let supported = Arc::clone(&self.supported);
+        let support_state = Arc::clone(&self.support_state);
         let ram_cache = Arc::clone(&self.cached_ram_slots);
         thread::spawn(move || {
-            let found = has_gigabyte_mobo_hid()
-                || has_asus_gpu_nvapi()
-                || has_kingston_fury_ram_smbus(&ram_cache);
-            supported.store(found, Ordering::Relaxed);
+            let state = if has_gigabyte_mobo_hid() || has_asus_gpu_nvapi() {
+                2u8
+            } else {
+                match has_kingston_fury_ram_smbus(&ram_cache) {
+                    RamProbe::Found => 2u8,
+                    RamProbe::NeedsAdmin => 1u8,
+                    RamProbe::NotFound => 0u8,
+                }
+            };
+            support_state.store(state, Ordering::Relaxed);
         });
     }
 
@@ -184,15 +206,6 @@ const FILE_SHARE_READ: DWORD = 0x0000_0001;
 const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
 const OPEN_EXISTING: DWORD = 3;
 const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GUID {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
 
 #[repr(C)]
 #[allow(non_snake_case, non_camel_case_types)]
@@ -452,9 +465,9 @@ fn has_gigabyte_mobo_hid() -> bool {
                 continue;
             }
 
-            let mut detail_buf = vec![0u8; req_size as usize];
+            let mut detail_buf = vec![0u32; (req_size as usize).div_ceil(size_of::<u32>())];
             let cb_size: DWORD = if size_of::<usize>() == 8 { 8 } else { 6 };
-            detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+            detail_buf[0] = cb_size;
             if SetupDiGetDeviceInterfaceDetailW(
                 dev_info,
                 &if_data,
@@ -467,7 +480,7 @@ fn has_gigabyte_mobo_hid() -> bool {
                 continue;
             }
 
-            let path_ptr = detail_buf.as_ptr().add(4) as *const u16;
+            let path_ptr = (detail_buf.as_ptr() as *const u8).add(4) as *const u16;
             let handle = CreateFileW(
                 path_ptr,
                 0,
@@ -540,10 +553,10 @@ fn apply_gigabyte_mobo_hid(preset: RgbPreset, brightness_pct: u8) -> bool {
                 continue;
             }
 
-            let mut detail_buf = vec![0u8; req_size as usize];
+            let mut detail_buf = vec![0u32; (req_size as usize).div_ceil(size_of::<u32>())];
             // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows (DWORD + WCHAR + padding)
             let cb_size: DWORD = if size_of::<usize>() == 8 { 8 } else { 6 };
-            detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+            detail_buf[0] = cb_size;
 
             if SetupDiGetDeviceInterfaceDetailW(
                 dev_info,
@@ -557,7 +570,7 @@ fn apply_gigabyte_mobo_hid(preset: RgbPreset, brightness_pct: u8) -> bool {
                 continue;
             }
 
-            let path_ptr = detail_buf.as_ptr().add(4) as *const u16;
+            let path_ptr = (detail_buf.as_ptr() as *const u8).add(4) as *const u16;
             let mut handle = CreateFileW(
                 path_ptr,
                 GENERIC_READ | GENERIC_WRITE,
@@ -831,8 +844,7 @@ unsafe fn ene_read_reg(
 
 fn has_asus_gpu_nvapi() -> bool {
     unsafe {
-        let dll = to_wide("nvapi64.dll");
-        let module = LoadLibraryW(dll.as_ptr());
+        let module = load_system_dll("nvapi64.dll");
         if module.is_null() {
             return false;
         }
@@ -912,8 +924,7 @@ fn has_asus_gpu_nvapi() -> bool {
 
 fn apply_asus_gpu_nvapi(preset: RgbPreset, brightness_pct: u8) -> bool {
     unsafe {
-        let dll = to_wide("nvapi64.dll");
-        let module = LoadLibraryW(dll.as_ptr());
+        let module = load_system_dll("nvapi64.dll");
         if module.is_null() {
             return false;
         }
@@ -1203,23 +1214,17 @@ unsafe fn is_kingston_fury_slot(execute: FnPawnIoExecute, handle: HANDLE, addr: 
         && piix4_smbus_read_byte_retry(execute, handle, addr, 0x00).is_some()
 }
 
-fn has_kingston_fury_ram_smbus(ram_cache: &Mutex<Option<(u64, Vec<u8>)>>) -> bool {
+enum RamProbe {
+    Found,
+    NeedsAdmin,
+    NotFound,
+}
+
+fn has_kingston_fury_ram_smbus(ram_cache: &Mutex<Option<(u64, Vec<u8>)>>) -> RamProbe {
     unsafe {
-        let candidates = [
-            "PawnIOLib.dll",
-            "C:\\Program Files\\PawnIO\\PawnIOLib.dll",
-        ];
-        let mut module = null_mut();
-        for path in candidates {
-            let w = to_wide(path);
-            let h = LoadLibraryW(w.as_ptr());
-            if !h.is_null() {
-                module = h;
-                break;
-            }
-        }
+        let module = load_pawnio_dll();
         if module.is_null() {
-            return false;
+            return RamProbe::NotFound;
         }
 
         let load_fn = |name: &[u8]| -> Option<*const c_void> {
@@ -1246,19 +1251,24 @@ fn has_kingston_fury_ram_smbus(ram_cache: &Mutex<Option<(u64, Vec<u8>)>>) -> boo
             ),
             _ => {
                 FreeLibrary(module);
-                return false;
+                return RamProbe::NotFound;
             }
         };
 
         let mut handle: HANDLE = null_mut();
-        if open(&mut handle) < 0 || handle.is_null() {
+        let hr_open = open(&mut handle);
+        if hr_open < 0 || handle.is_null() {
             FreeLibrary(module);
-            return false;
+            return if hr_open == E_ACCESSDENIED {
+                RamProbe::NeedsAdmin
+            } else {
+                RamProbe::NotFound
+            };
         }
         if load(handle, SMBUS_PIIX4_BIN.as_ptr(), SMBUS_PIIX4_BIN.len()) < 0 {
             close(handle);
             FreeLibrary(module);
-            return false;
+            return RamProbe::NotFound;
         }
 
         let mut found = false;
@@ -1281,7 +1291,11 @@ fn has_kingston_fury_ram_smbus(ram_cache: &Mutex<Option<(u64, Vec<u8>)>>) -> boo
 
         close(handle);
         FreeLibrary(module);
-        found
+        if found {
+            RamProbe::Found
+        } else {
+            RamProbe::NotFound
+        }
     }
 }
 
@@ -1291,19 +1305,7 @@ fn apply_kingston_fury_ram_smbus(
     ram_cache: &Mutex<Option<(u64, Vec<u8>)>>,
 ) -> RamResult {
     unsafe {
-        let candidates = [
-            "PawnIOLib.dll",
-            "C:\\Program Files\\PawnIO\\PawnIOLib.dll",
-        ];
-        let mut module = null_mut();
-        for path in candidates {
-            let w = to_wide(path);
-            let h = LoadLibraryW(w.as_ptr());
-            if !h.is_null() {
-                module = h;
-                break;
-            }
-        }
+        let module = load_pawnio_dll();
         if module.is_null() {
             return RamResult::NoPawnIo;
         }

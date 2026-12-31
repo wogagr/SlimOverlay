@@ -31,6 +31,7 @@ const TIMER_HOVER: usize = 2;
 const WM_DRIVES_READY: UINT = WM_APP + 2;
 const HOVER_POLL_MS: u32 = 100;
 const HOVER_PAD_PX: i32 = 4;
+const MUTEX_NAME: &str = "Local\\SlimOverlay2SingleInstanceMutex";
 const OVERLAY_CLASS_NAME: &str = "SlimOverlay2BarClass";
 const GRAPH_CLASS_NAME: &str = "SlimOverlay2GraphClass";
 const DRIVES_CLASS_NAME: &str = "SlimOverlay2DrivesClass";
@@ -99,6 +100,8 @@ thread_local! {
 }
 
 struct OffsetDlgState {
+    open: bool,
+    dlg_hwnd: HWND,
     edit_hwnd: HWND,
     done: bool,
     result: Option<i32>,
@@ -107,6 +110,8 @@ struct OffsetDlgState {
 impl OffsetDlgState {
     const fn new() -> Self {
         Self {
+            open: false,
+            dlg_hwnd: null_mut(),
             edit_hwnd: null_mut(),
             done: false,
             result: None,
@@ -165,17 +170,63 @@ unsafe extern "system" fn offset_dlg_wnd_proc(
             DestroyWindow(hwnd);
             0
         }
+        WM_DESTROY => {
+            OFFSET_DLG_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.done = true;
+                st.dlg_hwnd = null_mut();
+                st.edit_hwnd = null_mut();
+            });
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
 unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<i32> {
-    let dlg_w = 290;
-    let dlg_h = 132;
-    let scr_w = GetSystemMetrics(SM_CXSCREEN);
-    let scr_h = GetSystemMetrics(SM_CYSCREEN);
-    let x = ((scr_w - dlg_w) / 2).max(0);
-    let y = ((scr_h - dlg_h) / 2).max(0);
+    // Guard against re-entrant invocations while the modal dialog is already open
+    let existing = OFFSET_DLG_STATE.with(|cell| {
+        let st = cell.borrow();
+        if st.open && !st.dlg_hwnd.is_null() {
+            Some(st.dlg_hwnd)
+        } else {
+            None
+        }
+    });
+    if let Some(hwnd) = existing {
+        SetForegroundWindow(hwnd);
+        return None;
+    }
+
+    // Query active monitor under cursor for DPI scaling and centering
+    let mut pt = POINT::default();
+    GetCursorPos(&mut pt);
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    let mut dpi_x: UINT = 96;
+    let mut dpi_y: UINT = 96;
+    if hmon.is_null()
+        || GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0
+        || dpi_x == 0
+    {
+        dpi_x = 96;
+    }
+    let scale = dpi_x as f32 / 96.0;
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+
+    let dlg_w = s(290);
+    let dlg_h = s(136);
+    let mut mon_info: MONITORINFO = zeroed();
+    mon_info.cbSize = size_of::<MONITORINFO>() as DWORD;
+    let (x, y) = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mon_info) != 0 {
+        let work = mon_info.rcWork;
+        let cx = work.left + ((work.right - work.left - dlg_w) / 2).max(0);
+        let cy = work.top + ((work.bottom - work.top - dlg_h) / 2).max(0);
+        (cx, cy)
+    } else {
+        let scr_w = GetSystemMetrics(SM_CXSCREEN);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN);
+        (((scr_w - dlg_w) / 2).max(0), ((scr_h - dlg_h) / 2).max(0))
+    };
 
     let dlg = CreateWindowExW(
         WS_EX_TOPMOST,
@@ -195,16 +246,37 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         return None;
     }
 
-    let font = GetStockObject(DEFAULT_GUI_FONT) as WPARAM;
+    let owned_font = CreateFontW(
+        -s(12),
+        0,
+        0,
+        0,
+        400, // FW_NORMAL
+        0,
+        0,
+        0,
+        1, // DEFAULT_CHARSET
+        0, // OUT_DEFAULT_PRECIS
+        0, // CLIP_DEFAULT_PRECIS
+        5, // CLEARTYPE_QUALITY
+        0, // DEFAULT_PITCH
+        to_wide("Segoe UI").as_ptr(),
+    );
+    let font = if !owned_font.is_null() {
+        owned_font as WPARAM
+    } else {
+        GetStockObject(DEFAULT_GUI_FONT) as WPARAM
+    };
+
     let lbl = CreateWindowExW(
         0,
         to_wide("STATIC").as_ptr(),
         to_wide("Right offset (logical px, 0 - 2000):").as_ptr(),
         WS_CHILD | WS_VISIBLE,
-        14,
-        14,
-        248,
-        18,
+        s(14),
+        s(14),
+        s(248),
+        s(18),
         dlg,
         null_mut(),
         hinstance,
@@ -215,10 +287,10 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         to_wide("EDIT").as_ptr(),
         to_wide(&current_px.to_string()).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-        14,
-        36,
-        248,
-        24,
+        s(14),
+        s(36),
+        s(248),
+        s(24),
         dlg,
         null_mut(),
         hinstance,
@@ -229,10 +301,10 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         to_wide("BUTTON").as_ptr(),
         to_wide("OK").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        98,
-        70,
-        78,
-        26,
+        s(98),
+        s(70),
+        s(78),
+        s(26),
         dlg,
         IDOK as HMENU,
         hinstance,
@@ -243,10 +315,10 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         to_wide("BUTTON").as_ptr(),
         to_wide("Cancel").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        184,
-        70,
-        78,
-        26,
+        s(184),
+        s(70),
+        s(78),
+        s(26),
         dlg,
         IDCANCEL as HMENU,
         hinstance,
@@ -261,6 +333,8 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
 
     OFFSET_DLG_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        st.open = true;
+        st.dlg_hwnd = dlg;
         st.edit_hwnd = edit;
         st.done = false;
         st.result = None;
@@ -272,9 +346,15 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         SendMessageW(edit, EM_SETSEL, 0, -1);
     }
 
+    let mut got_quit: Option<INT> = None;
     let mut msg: MSG = zeroed();
     while !OFFSET_DLG_STATE.with(|c| c.borrow().done) {
-        if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+        let ret = GetMessageW(&mut msg, null_mut(), 0, 0);
+        if ret == 0 {
+            got_quit = Some(msg.wParam as INT);
+            break;
+        }
+        if ret < 0 {
             break;
         }
         if IsDialogMessageW(dlg, &msg) == 0 {
@@ -283,11 +363,27 @@ unsafe fn prompt_custom_offset(hinstance: HINSTANCE, current_px: i32) -> Option<
         }
     }
 
-    OFFSET_DLG_STATE.with(|cell| {
+    if IsWindow(dlg) != 0 {
+        DestroyWindow(dlg);
+    }
+    if !owned_font.is_null() {
+        DeleteObject(owned_font);
+    }
+
+    let res = OFFSET_DLG_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        st.open = false;
+        st.dlg_hwnd = null_mut();
         st.edit_hwnd = null_mut();
+        st.done = false;
         st.result.take()
-    })
+    });
+
+    if let Some(code) = got_quit {
+        PostQuitMessage(code);
+    }
+
+    res
 }
 
 unsafe fn create_overlay_window(hinstance: HINSTANCE) -> HWND {
@@ -396,11 +492,14 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
     while state.overlays.len() > target_count {
         if let Some(ov) = state.overlays.pop() {
             if !ov.drives_hwnd.is_null() {
+                state.renderer.release_surface(ov.drives_hwnd);
                 DestroyWindow(ov.drives_hwnd);
             }
             if !ov.graph_hwnd.is_null() {
+                state.renderer.release_surface(ov.graph_hwnd);
                 DestroyWindow(ov.graph_hwnd);
             }
+            state.renderer.release_surface(ov.hwnd);
             DestroyWindow(ov.hwnd);
         }
     }
@@ -420,7 +519,7 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
         });
     }
 
-    let want_panel = state.config.visible && (state.config.show_graph || state.config.show_info_card);
+    let want_panel = state.config.wants_panel_window();
     let want_drives = state.config.visible && state.config.show_drives_bar;
     for ov in &mut state.overlays {
         if want_panel {
@@ -429,6 +528,7 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
                     create_graph_window(state.hinstance, state.config.graph_always_on_top);
             }
         } else if !ov.graph_hwnd.is_null() {
+            state.renderer.release_surface(ov.graph_hwnd);
             DestroyWindow(ov.graph_hwnd);
             ov.graph_hwnd = null_mut();
         }
@@ -440,6 +540,7 @@ unsafe fn sync_overlay_windows(state: &mut AppState, target_count: usize) {
                 ov.last_drives_key = None;
             }
         } else if !ov.drives_hwnd.is_null() {
+            state.renderer.release_surface(ov.drives_hwnd);
             DestroyWindow(ov.drives_hwnd);
             ov.drives_hwnd = null_mut();
             ov.drive_hitboxes.clear();
@@ -631,8 +732,7 @@ fn update_overlay(state: &mut AppState) {
         if let Some(rect) = bar_rect {
             ov.rect = rect;
             let mut anchor_rect = rect;
-            if (state.config.show_graph || state.config.show_info_card) && !ov.graph_hwnd.is_null()
-            {
+            if state.config.wants_panel_window() && !ov.graph_hwnd.is_null() {
                 if let Some(grect) = state.renderer.render_graph_to_monitor(
                     ov.graph_hwnd,
                     mon,
@@ -842,7 +942,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     cell.try_borrow_mut().ok().and_then(|mut g| {
                         g.as_mut().map(|s| {
                             s.cached_monitors = enumerate_monitors();
-                            let rgb_supported = s.rgb.is_supported();
+                            let rgb_support = s.rgb.support_state();
                             let rgb_hint = s.rgb.status_hint();
                             (
                                 s.ctrl_hwnd,
@@ -850,13 +950,13 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 s.cached_monitors.clone(),
                                 s.cached_gpu_names.clone(),
                                 s.needs_admin_for_cpu_temp,
-                                rgb_supported,
+                                rgb_support,
                                 rgb_hint,
                             )
                         })
                     })
                 });
-                if let Some((h, cfg, mons, gpu_names, needs_admin, rgb_supported, rgb_hint)) =
+                if let Some((h, cfg, mons, gpu_names, needs_admin, rgb_support, rgb_hint)) =
                     menu_ctx
                 {
                     let auto_on = autostart::is_enabled();
@@ -867,7 +967,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         &gpu_names,
                         needs_admin,
                         auto_on,
-                        rgb_supported,
+                        rgb_support,
                         rgb_hint.as_deref(),
                     );
                 }
@@ -1168,6 +1268,13 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                         );
                                         if (res as isize) > 32 {
                                             should_quit = true;
+                                        } else {
+                                            // UAC was cancelled or ShellExecuteW failed — restore single-instance mutex
+                                            let mutex_name = to_wide(MUTEX_NAME);
+                                            let m = CreateMutexW(null(), 0, mutex_name.as_ptr());
+                                            if !m.is_null() {
+                                                state.mutex = m;
+                                            }
                                         }
                                     }
                                 }
@@ -1201,6 +1308,17 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_UPDATE);
             KillTimer(hwnd, TIMER_HOVER);
+            OFFSET_DLG_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if st.open && !st.dlg_hwnd.is_null() {
+                    let dlg = st.dlg_hwnd;
+                    st.done = true;
+                    drop(st);
+                    if IsWindow(dlg) != 0 {
+                        DestroyWindow(dlg);
+                    }
+                }
+            });
             APP.with(|cell| {
                 *cell.borrow_mut() = None;
             });
@@ -1236,7 +1354,7 @@ fn toggle_visibility(state: &mut AppState) {
 
 fn main() {
     unsafe {
-        let mutex_name = to_wide("Local\\SlimOverlay2SingleInstanceMutex");
+        let mutex_name = to_wide(MUTEX_NAME);
         let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);

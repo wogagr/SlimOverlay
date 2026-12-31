@@ -112,20 +112,45 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn has_graph_series(&self) -> bool {
+        self.graph_cpu
+            || self.graph_ram
+            || self.graph_gpu
+            || self.graph_vram
+            || self.graph_net_in
+            || self.graph_net_out
+            || self.graph_disk_read
+            || self.graph_disk_write
+    }
+
+    pub fn wants_panel_window(&self) -> bool {
+        self.visible && ((self.show_graph && self.has_graph_series()) || self.show_info_card)
+    }
+
     fn ini_path() -> Option<PathBuf> {
+        let mut exe = std::env::current_exe().ok()?;
+        exe.set_file_name("SlimOverlay.ini");
+        Some(exe)
+    }
+
+    fn legacy_ini_path() -> Option<PathBuf> {
         let mut exe = std::env::current_exe().ok()?;
         exe.set_file_name("slim-overlay-2.ini");
         Some(exe)
     }
 
     pub fn load() -> Self {
+        let content = Self::ini_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .or_else(|| Self::legacy_ini_path().and_then(|p| fs::read_to_string(p).ok()));
+        let Some(content) = content else {
+            return Self::default();
+        };
+        Self::parse_ini(&content)
+    }
+
+    pub fn parse_ini(content: &str) -> Self {
         let mut cfg = Self::default();
-        let Some(path) = Self::ini_path() else {
-            return cfg;
-        };
-        let Ok(content) = fs::read_to_string(path) else {
-            return cfg;
-        };
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -300,10 +325,7 @@ impl AppConfig {
         cfg
     }
 
-    pub fn save(&self) {
-        let Some(path) = Self::ini_path() else {
-            return;
-        };
+    pub fn to_ini(&self) -> String {
         let mon_str = match &self.monitors {
             MonitorSelection::Primary => "primary".to_string(),
             MonitorSelection::All => "all".to_string(),
@@ -314,10 +336,94 @@ impl AppConfig {
             GpuSelection::All => "all".to_string(),
             GpuSelection::Single(idx) => idx.to_string(),
         };
-        let content = format!(
+        format!(
             "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\npower_mode={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nshow_drives_bar={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nui_scale_pct={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\ngpu={}\nrgb_preset={}\nrgb_brightness={}\n",
             self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.power_mode.as_str(), self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.show_drives_bar, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.ui_scale_pct, self.right_offset_px, self.refresh_ms, mon_str, gpu_str, rgb_str, self.rgb_brightness
-        );
-        let _ = fs::write(path, content);
+        )
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::ini_path() else {
+            return;
+        };
+        let _ = fs::write(path, self.to_ini());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ini_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.compact = true;
+        cfg.power_mode = PowerDisplayMode::TotalOnly;
+        cfg.show_graph = true;
+        cfg.graph_net_in = true;
+        cfg.ui_scale_pct = 150;
+        cfg.right_offset_px = 320;
+        cfg.monitors = MonitorSelection::Custom(vec!["\\\\.\\DISPLAY2".to_string()]);
+        cfg.gpu_selection = GpuSelection::Single(1);
+        cfg.rgb_preset = Some(RgbPreset::Green);
+        cfg.rgb_brightness = 50;
+
+        let parsed = AppConfig::parse_ini(&cfg.to_ini());
+        assert_eq!(parsed.compact, cfg.compact);
+        assert_eq!(parsed.power_mode, PowerDisplayMode::TotalOnly);
+        assert_eq!(parsed.show_graph, true);
+        assert_eq!(parsed.graph_net_in, true);
+        assert_eq!(parsed.ui_scale_pct, 150);
+        assert_eq!(parsed.right_offset_px, 320);
+        assert_eq!(parsed.monitors, cfg.monitors);
+        assert_eq!(parsed.gpu_selection, GpuSelection::Single(1));
+        assert_eq!(parsed.rgb_preset, Some(RgbPreset::Green));
+        assert_eq!(parsed.rgb_brightness, 50);
+    }
+
+    #[test]
+    fn parse_ini_clamps_and_handles_aliases() {
+        let ini = "\
+            # comment\n\
+            ; another comment\n\
+            opacity=10\n\
+            ui_scale_pct=999\n\
+            right_offset_px=-50\n\
+            refresh_ms=50\n\
+            show_power=true\n\
+            monitors=all\n\
+            gpu=all\n\
+            rgb_brightness=0\n";
+        let cfg = AppConfig::parse_ini(ini);
+        assert_eq!(cfg.opacity, 80);
+        assert_eq!(cfg.ui_scale_pct, 250);
+        assert_eq!(cfg.right_offset_px, 0);
+        assert_eq!(cfg.refresh_ms, 250);
+        assert_eq!(cfg.power_mode, PowerDisplayMode::Full);
+        assert_eq!(cfg.monitors, MonitorSelection::All);
+        assert_eq!(cfg.gpu_selection, GpuSelection::All);
+        assert_eq!(cfg.rgb_brightness, 1);
+    }
+
+    #[test]
+    fn wants_panel_window_requires_active_series_or_info_card() {
+        let mut cfg = AppConfig::default();
+        cfg.show_graph = true;
+        cfg.show_info_card = false;
+        assert!(cfg.has_graph_series());
+        assert!(cfg.wants_panel_window());
+
+        cfg.graph_cpu = false;
+        cfg.graph_ram = false;
+        cfg.graph_gpu = false;
+        cfg.graph_vram = false;
+        assert!(!cfg.has_graph_series());
+        assert!(!cfg.wants_panel_window());
+
+        cfg.show_info_card = true;
+        assert!(cfg.wants_panel_window());
+
+        cfg.visible = false;
+        assert!(!cfg.wants_panel_window());
     }
 }

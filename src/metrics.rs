@@ -184,17 +184,19 @@ fn read_primary_ipv4() -> Option<String> {
         if size < 4 || size > 1_048_576 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetIpAddrTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0) != 0 {
+        let mut buf = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let mut buf_bytes = (buf.len() * size_of::<u32>()) as ULONG;
+        if GetIpAddrTable(buf.as_mut_ptr() as *mut c_void, &mut buf_bytes, 0) != 0 {
             return None;
         }
-        let count = *(buf.as_ptr() as *const DWORD) as usize;
-        let rows_ptr = buf.as_ptr().add(4) as *const MIB_IPADDRROW;
-        let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_IPADDRROW>();
+        let count = buf[0] as usize;
+        let byte_len = buf.len() * size_of::<u32>();
+        let rows_ptr = (buf.as_ptr() as *const u8).add(4) as *const MIB_IPADDRROW;
+        let max_rows = byte_len.saturating_sub(4) / size_of::<MIB_IPADDRROW>();
         let mut fallback: Option<String> = None;
 
         for i in 0..count.min(max_rows) {
-            let row = *rows_ptr.add(i);
+            let row = std::ptr::read_unaligned(rows_ptr.add(i));
             let b = row.dwAddr.to_le_bytes();
             if b[0] == 0 || b[0] == 127 {
                 continue; // skip 0.0.0.0 and 127.x.x.x loopback
@@ -225,17 +227,19 @@ fn read_tcp_counts() -> (u32, u32) {
         if size < 4 || size > 4_194_304 {
             return (0, 0);
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0) != 0 {
+        let mut buf = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let mut buf_bytes = (buf.len() * size_of::<u32>()) as ULONG;
+        if GetTcpTable(buf.as_mut_ptr() as *mut c_void, &mut buf_bytes, 0) != 0 {
             return (0, 0);
         }
-        let count = *(buf.as_ptr() as *const DWORD) as usize;
-        let rows_ptr = buf.as_ptr().add(4) as *const MIB_TCPROW;
-        let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_TCPROW>();
+        let count = buf[0] as usize;
+        let byte_len = buf.len() * size_of::<u32>();
+        let rows_ptr = (buf.as_ptr() as *const u8).add(4) as *const MIB_TCPROW;
+        let max_rows = byte_len.saturating_sub(4) / size_of::<MIB_TCPROW>();
         let mut est = 0u32;
         let actual = count.min(max_rows);
         for i in 0..actual {
-            let row = *rows_ptr.add(i);
+            let row = std::ptr::read_unaligned(rows_ptr.add(i));
             if row.dwState == MIB_TCP_STATE_ESTAB {
                 est += 1;
             }
@@ -286,19 +290,9 @@ struct NvmlBackend {
 
 impl NvmlBackend {
     unsafe fn try_init() -> Option<Self> {
-        let candidates = [
-            "nvml.dll",
-            "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll",
-        ];
-
-        let mut module = null_mut();
-        for path in candidates {
-            let wide = to_wide(path);
-            let h = LoadLibraryW(wide.as_ptr());
-            if !h.is_null() {
-                module = h;
-                break;
-            }
+        let mut module = load_system_dll("nvml.dll");
+        if module.is_null() {
+            module = load_dll_from_path("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
         }
         if module.is_null() {
             return None;
@@ -483,6 +477,375 @@ impl Drop for NvmlBackend {
 }
 
 // ============================================================================
+// DXGI Hardware Adapter Enumeration (VRAM Total, Name, LUID for PDH matching)
+// ============================================================================
+
+const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+const IID_IDXGIFACTORY1: GUID = GUID {
+    data1: 0x770a_ae78,
+    data2: 0xf26f,
+    data3: 0x4dba,
+    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct DxgiAdapterDesc1 {
+    Description: [u16; 128],
+    VendorId: u32,
+    DeviceId: u32,
+    SubSysId: u32,
+    Revision: u32,
+    DedicatedVideoMemory: usize,
+    DedicatedSystemMemory: usize,
+    SharedSystemMemory: usize,
+    AdapterLuidLow: u32,
+    AdapterLuidHigh: i32,
+    Flags: u32,
+}
+
+#[derive(Debug, Clone)]
+struct DxgiAdapterInfo {
+    name: String,
+    vendor_id: u32,
+    vram_total_gb: Option<f32>,
+    dedicated_bytes: usize,
+    luid_tag: String,
+}
+
+type FnCreateDxgiFactory1 =
+    unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> i32;
+type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+type FnDxgiEnumAdapters1 =
+    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+type FnDxgiGetDesc1 =
+    unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+
+fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+    let mut adapters = Vec::new();
+    let mut seen_luids: Vec<(i32, u32)> = Vec::new();
+    let gb = 1024.0 * 1024.0 * 1024.0;
+
+    unsafe {
+        let module = load_system_dll("dxgi.dll");
+        if module.is_null() {
+            return adapters;
+        }
+        let proc = GetProcAddress(module, b"CreateDXGIFactory1\0".as_ptr());
+        if proc.is_null() {
+            FreeLibrary(module);
+            return adapters;
+        }
+        let create_factory: FnCreateDxgiFactory1 = std::mem::transmute(proc);
+        let mut factory: *mut c_void = null_mut();
+        if create_factory(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
+            FreeLibrary(module);
+            return adapters;
+        }
+
+        let factory_vtbl = *(factory as *const *const *const c_void);
+        let factory_release: FnComRelease = std::mem::transmute(*factory_vtbl.add(2));
+        let enum_adapters1: FnDxgiEnumAdapters1 = std::mem::transmute(*factory_vtbl.add(12));
+
+        let mut idx = 0u32;
+        while idx < 16 {
+            let mut adapter: *mut c_void = null_mut();
+            let hr = enum_adapters1(factory, idx, &mut adapter);
+            idx += 1;
+            if hr < 0 || adapter.is_null() {
+                break;
+            }
+
+            let adapter_vtbl = *(adapter as *const *const *const c_void);
+            let adapter_release: FnComRelease = std::mem::transmute(*adapter_vtbl.add(2));
+            let get_desc1: FnDxgiGetDesc1 = std::mem::transmute(*adapter_vtbl.add(10));
+
+            let mut desc: DxgiAdapterDesc1 = zeroed();
+            if get_desc1(adapter, &mut desc) >= 0 && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0
+            {
+                let luid_key = (desc.AdapterLuidHigh, desc.AdapterLuidLow);
+                if !seen_luids.contains(&luid_key) {
+                    seen_luids.push(luid_key);
+                    let len = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let raw_name = String::from_utf16_lossy(&desc.Description[..len]);
+                    let name = raw_name.trim().to_string();
+                    let vram_total_gb = if desc.DedicatedVideoMemory > 0 {
+                        Some((desc.DedicatedVideoMemory as f64 / gb) as f32)
+                    } else {
+                        None
+                    };
+                    let luid_tag = format!(
+                        "luid_0x{:08x}_0x{:08x}",
+                        desc.AdapterLuidHigh as u32, desc.AdapterLuidLow
+                    );
+                    adapters.push(DxgiAdapterInfo {
+                        name: if name.is_empty() {
+                            format!("GPU {}", adapters.len())
+                        } else {
+                            name
+                        },
+                        vendor_id: desc.VendorId,
+                        vram_total_gb,
+                        dedicated_bytes: desc.DedicatedVideoMemory,
+                        luid_tag,
+                    });
+                }
+            }
+
+            adapter_release(adapter);
+        }
+
+        factory_release(factory);
+        FreeLibrary(module);
+    }
+
+    // Sort discrete GPUs (larger DedicatedVideoMemory) before integrated GPUs
+    adapters.sort_by(|a, b| b.dedicated_bytes.cmp(&a.dedicated_bytes));
+    adapters.truncate(8);
+    adapters
+}
+
+// ============================================================================
+// AMD ADL2 Backend (atiadlxx.dll) for Live GPU Temp, Board Power & Activity
+// ============================================================================
+
+const AMD_VENDOR_ID: i32 = 0x1002;
+const ADL_MAX_PATH: usize = 256;
+const ADL_PMLOG_MAX_SENSORS: usize = 256;
+
+const ADL_PMLOG_TEMPERATURE_EDGE: usize = 8;
+const ADL_PMLOG_INFO_ACTIVITY_GFX: usize = 19;
+const ADL_PMLOG_ASIC_POWER: usize = 23;
+const ADL_PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
+const ADL_PMLOG_TEMPERATURE_SOC: usize = 29;
+const ADL_PMLOG_BOARD_POWER: usize = 73;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlAdapterInfo {
+    i_size: i32,
+    i_adapter_index: i32,
+    str_udid: [u8; ADL_MAX_PATH],
+    i_bus_number: i32,
+    i_device_number: i32,
+    i_function_number: i32,
+    i_vendor_id: i32,
+    str_adapter_name: [u8; ADL_MAX_PATH],
+    str_display_name: [u8; ADL_MAX_PATH],
+    i_present: i32,
+    i_exist: i32,
+    str_driver_path: [u8; ADL_MAX_PATH],
+    str_driver_path_ext: [u8; ADL_MAX_PATH],
+    str_pnp_string: [u8; ADL_MAX_PATH],
+    i_os_display_index: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlSingleSensorData {
+    supported: i32,
+    value: i32,
+}
+
+#[repr(C)]
+struct AdlPmLogDataOutput {
+    size: i32,
+    sensors: [AdlSingleSensorData; ADL_PMLOG_MAX_SENSORS],
+}
+
+type FnAdlMalloc = unsafe extern "system" fn(i32) -> *mut c_void;
+type FnAdl2MainControlCreate = unsafe extern "C" fn(FnAdlMalloc, i32, *mut *mut c_void) -> i32;
+type FnAdl2MainControlDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnAdl2AdapterNumberOfAdaptersGet = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+type FnAdl2AdapterAdapterInfoGet =
+    unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32;
+type FnAdl2NewQueryPmLogDataGet =
+    unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmLogDataOutput) -> i32;
+
+unsafe extern "system" fn adl_malloc_cb(size: i32) -> *mut c_void {
+    let bytes = size.max(1) as usize;
+    HeapAlloc(GetProcessHeap(), 0, bytes)
+}
+
+struct AdlDevice {
+    adapter_index: i32,
+    name: String,
+}
+
+struct AdlReading {
+    name: String,
+    usage_pct: Option<f32>,
+    temp_c: Option<f32>,
+    power_w: Option<f32>,
+}
+
+struct AdlBackend {
+    module: HMODULE,
+    context: *mut c_void,
+    devices: Vec<AdlDevice>,
+    destroy: FnAdl2MainControlDestroy,
+    query_pmlog: FnAdl2NewQueryPmLogDataGet,
+}
+
+impl AdlBackend {
+    unsafe fn try_init() -> Option<Self> {
+        let module = load_system_dll("atiadlxx.dll");
+        if module.is_null() {
+            return None;
+        }
+
+        let load_fn = |name: &[u8]| -> Option<*const c_void> {
+            let p = GetProcAddress(module, name.as_ptr());
+            if p.is_null() { None } else { Some(p) }
+        };
+
+        let (create, destroy, get_num, get_info, query_pmlog): (
+            FnAdl2MainControlCreate,
+            FnAdl2MainControlDestroy,
+            FnAdl2AdapterNumberOfAdaptersGet,
+            FnAdl2AdapterAdapterInfoGet,
+            FnAdl2NewQueryPmLogDataGet,
+        ) = match (
+            load_fn(b"ADL2_Main_Control_Create\0"),
+            load_fn(b"ADL2_Main_Control_Destroy\0"),
+            load_fn(b"ADL2_Adapter_NumberOfAdapters_Get\0"),
+            load_fn(b"ADL2_Adapter_AdapterInfo_Get\0"),
+            load_fn(b"ADL2_New_QueryPMLogData_Get\0"),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (
+                std::mem::transmute(a),
+                std::mem::transmute(b),
+                std::mem::transmute(c),
+                std::mem::transmute(d),
+                std::mem::transmute(e),
+            ),
+            _ => {
+                FreeLibrary(module);
+                return None;
+            }
+        };
+
+        let mut context: *mut c_void = null_mut();
+        if create(adl_malloc_cb, 1, &mut context) != 0 || context.is_null() {
+            FreeLibrary(module);
+            return None;
+        }
+
+        let mut num_adapters: i32 = 0;
+        if get_num(context, &mut num_adapters) != 0 || num_adapters <= 0 {
+            destroy(context);
+            FreeLibrary(module);
+            return None;
+        }
+
+        let count = (num_adapters as usize).min(64);
+        let mut infos = vec![zeroed::<AdlAdapterInfo>(); count];
+        let byte_size = (count * size_of::<AdlAdapterInfo>()) as i32;
+        if get_info(context, infos.as_mut_ptr(), byte_size) != 0 {
+            destroy(context);
+            FreeLibrary(module);
+            return None;
+        }
+
+        let mut devices = Vec::new();
+        let mut seen_bdf: Vec<(i32, i32, i32)> = Vec::new();
+        for info in &infos {
+            if info.i_vendor_id != AMD_VENDOR_ID {
+                continue;
+            }
+            if info.i_present == 0 && info.i_exist == 0 {
+                continue;
+            }
+            let bdf = (info.i_bus_number, info.i_device_number, info.i_function_number);
+            if seen_bdf.contains(&bdf) {
+                continue;
+            }
+            seen_bdf.push(bdf);
+            let name = cstr_from_bytes(&info.str_adapter_name).trim().to_string();
+            devices.push(AdlDevice {
+                adapter_index: info.i_adapter_index,
+                name,
+            });
+        }
+
+        if devices.is_empty() {
+            destroy(context);
+            FreeLibrary(module);
+            return None;
+        }
+
+        Some(Self {
+            module,
+            context,
+            devices,
+            destroy,
+            query_pmlog,
+        })
+    }
+
+    fn read_all(&self) -> Vec<AdlReading> {
+        let mut out = Vec::with_capacity(self.devices.len());
+        unsafe {
+            for dev in &self.devices {
+                let mut data: AdlPmLogDataOutput = zeroed();
+                data.size = size_of::<AdlPmLogDataOutput>() as i32;
+                let mut usage_pct = None;
+                let mut temp_c = None;
+                let mut power_w = None;
+
+                if (self.query_pmlog)(self.context, dev.adapter_index, &mut data) == 0 {
+                    for idx in [
+                        ADL_PMLOG_TEMPERATURE_EDGE,
+                        ADL_PMLOG_TEMPERATURE_HOTSPOT,
+                        ADL_PMLOG_TEMPERATURE_SOC,
+                    ] {
+                        let s = data.sensors[idx];
+                        if s.supported != 0 && (5..=130).contains(&s.value) {
+                            temp_c = Some(s.value as f32);
+                            break;
+                        }
+                    }
+
+                    for idx in [ADL_PMLOG_BOARD_POWER, ADL_PMLOG_ASIC_POWER] {
+                        let s = data.sensors[idx];
+                        if s.supported != 0 && (0..=1000).contains(&s.value) {
+                            power_w = Some(s.value as f32);
+                            break;
+                        }
+                    }
+
+                    let act = data.sensors[ADL_PMLOG_INFO_ACTIVITY_GFX];
+                    if act.supported != 0 && (0..=100).contains(&act.value) {
+                        usage_pct = Some(act.value as f32);
+                    }
+                }
+
+                out.push(AdlReading {
+                    name: dev.name.clone(),
+                    usage_pct,
+                    temp_c,
+                    power_w,
+                });
+            }
+        }
+        out
+    }
+}
+
+impl Drop for AdlBackend {
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy)(self.context);
+            FreeLibrary(self.module);
+        }
+    }
+}
+
+// ============================================================================
 // PDH Backend (Thermal Zone CPU Temp + Non-NVIDIA GPU fallback)
 // ============================================================================
 
@@ -587,12 +950,13 @@ impl PdhBackend {
             return Vec::new();
         }
 
-        let mut buf = vec![0u8; buf_size as usize];
+        let mut buf = vec![0u64; (buf_size as usize).div_ceil(size_of::<u64>())];
+        let mut aligned_size = (buf.len() * size_of::<u64>()) as DWORD;
         let items_ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
         let status = PdhGetFormattedCounterArrayW(
             counter,
             PDH_FMT_DOUBLE,
-            &mut buf_size,
+            &mut aligned_size,
             &mut item_count,
             items_ptr,
         );
@@ -600,7 +964,9 @@ impl PdhBackend {
             return Vec::new();
         }
 
-        let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
+        let max_items = (buf.len() * size_of::<u64>()) / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let actual_count = (item_count as usize).min(max_items);
+        let items = std::slice::from_raw_parts(items_ptr, actual_count);
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             if item.FmtValue.CStatus == 0 {
@@ -655,44 +1021,41 @@ impl PdhBackend {
             return (None, None);
         }
         unsafe {
-            let gpu_pct = if !self.gpu_util.is_null() {
-                let items = Self::read_counter_array(self.gpu_util);
-                if items.is_empty() {
-                    None
-                } else {
-                    let mut sum_3d = 0.0f64;
-                    let mut sum_any = 0.0f64;
-                    for (name, val) in items {
-                        if val > 0.0 {
-                            if name.contains("engtype_3D") {
-                                sum_3d += val;
-                            }
-                            if val > sum_any {
-                                sum_any = val;
-                            }
-                        }
-                    }
-                    let pct = if sum_3d > 0.0 { sum_3d } else { sum_any };
-                    Some((pct as f32).clamp(0.0, 100.0))
-                }
-            } else {
-                None
-            };
-
-            let vram_gb = if !self.gpu_vram.is_null() {
-                let items = Self::read_counter_array(self.gpu_vram);
-                let max_bytes = items.into_iter().map(|(_, v)| v).fold(0.0f64, f64::max);
-                if max_bytes > 0.0 {
-                    Some((max_bytes / (1024.0 * 1024.0 * 1024.0)) as f32)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            (gpu_pct, vram_gb)
+            let util_items = Self::read_counter_array(self.gpu_util);
+            let vram_items = Self::read_counter_array(self.gpu_vram);
+            extract_gpu_metrics_for_luid(&util_items, &vram_items, "")
         }
+    }
+
+    fn read_gpus_for_adapters(&self, adapters: &[DxgiAdapterInfo]) -> Vec<GpuSnapshot> {
+        let (util_items, vram_items) = if self.primed {
+            unsafe {
+                (
+                    Self::read_counter_array(self.gpu_util),
+                    Self::read_counter_array(self.gpu_vram),
+                )
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        adapters
+            .iter()
+            .enumerate()
+            .map(|(index, adapter)| {
+                let (usage_pct, vram_used_gb) =
+                    extract_gpu_metrics_for_luid(&util_items, &vram_items, &adapter.luid_tag);
+                GpuSnapshot {
+                    index,
+                    name: adapter.name.clone(),
+                    usage_pct,
+                    vram_used_gb,
+                    vram_total_gb: adapter.vram_total_gb,
+                    temp_c: None,
+                    power_w: None,
+                }
+            })
+            .collect()
     }
 
     fn read_network_bps(&self) -> (f64, f64) {
@@ -751,6 +1114,59 @@ impl Drop for PdhBackend {
     }
 }
 
+fn extract_gpu_metrics_for_luid(
+    util_items: &[(String, f64)],
+    vram_items: &[(String, f64)],
+    luid_tag: &str,
+) -> (Option<f32>, Option<f32>) {
+    let matches_luid = |name: &str| -> bool {
+        luid_tag.is_empty() || name.to_ascii_lowercase().contains(luid_tag)
+    };
+
+    let mut found_util = false;
+    let mut sum_3d = 0.0f64;
+    let mut max_any = 0.0f64;
+    for (name, val) in util_items {
+        if !matches_luid(name) {
+            continue;
+        }
+        found_util = true;
+        if *val > 0.0 {
+            if name.contains("engtype_3D") {
+                sum_3d += *val;
+            }
+            if *val > max_any {
+                max_any = *val;
+            }
+        }
+    }
+    let gpu_pct = if found_util {
+        let pct = if sum_3d > 0.0 { sum_3d } else { max_any };
+        Some((pct as f32).clamp(0.0, 100.0))
+    } else {
+        None
+    };
+
+    let mut found_vram = false;
+    let mut max_bytes = 0.0f64;
+    for (name, val) in vram_items {
+        if !matches_luid(name) {
+            continue;
+        }
+        found_vram = true;
+        if *val > max_bytes {
+            max_bytes = *val;
+        }
+    }
+    let vram_gb = if found_vram && (max_bytes > 0.0 || !luid_tag.is_empty()) {
+        Some((max_bytes / (1024.0 * 1024.0 * 1024.0)) as f32)
+    } else {
+        None
+    };
+
+    (gpu_pct, vram_gb)
+}
+
 // ============================================================================
 // HWiNFO64 Shared Memory CPU Temp Reader (Global\HWiNFO_SENS_SM2)
 // ============================================================================
@@ -788,6 +1204,16 @@ fn cstr_from_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+unsafe fn mapped_region_size(base: *const c_void) -> usize {
+    let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
+    let ret = VirtualQuery(base, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
+    if ret == 0 {
+        0
+    } else {
+        mbi.RegionSize
+    }
+}
+
 fn read_hwinfo_cpu_temp() -> Option<f32> {
     unsafe {
         let mut handle = null_mut();
@@ -808,47 +1234,67 @@ fn read_hwinfo_cpu_temp() -> Option<f32> {
             return None;
         }
 
-        let header = std::ptr::read_unaligned(base as *const HwinfoHeader);
-        let sig = header.signature;
-        let offset_reading = header.offset_reading as usize;
-        let size_reading = header.size_reading as usize;
-        let num_readings = header.num_readings as usize;
-
+        let region_size = mapped_region_size(base);
         let mut result: Option<(u8, f32)> = None;
 
-        // "HWiS" in little endian = 0x53695748
-        if sig == 0x5369_5748 && size_reading >= size_of::<HwinfoReading>() && num_readings < 8192 {
-            let base_bytes = base as *const u8;
-            for i in 0..num_readings {
-                let ptr = base_bytes.add(offset_reading + i * size_reading) as *const HwinfoReading;
-                let reading = std::ptr::read_unaligned(ptr);
-                if reading.reading_type != 1 {
-                    continue;
-                }
-                let val = reading.value;
-                if !(5.0..130.0).contains(&val) {
-                    continue;
-                }
-                let label = cstr_from_bytes(&reading.label_orig);
-                let lower = label.to_ascii_lowercase();
+        if region_size >= size_of::<HwinfoHeader>() {
+            let header = std::ptr::read_unaligned(base as *const HwinfoHeader);
+            let sig = header.signature;
+            let offset_reading = header.offset_reading as usize;
+            let size_reading = header.size_reading as usize;
+            let num_readings = header.num_readings as usize;
 
-                let priority = if lower.contains("cpu package")
-                    || lower.contains("tctl/tdie")
-                    || lower.contains("cpu (tdie)")
-                {
-                    1
-                } else if lower.contains("core max") || lower.contains("cpu die") {
-                    2
-                } else if lower == "cpu" || lower.starts_with("cpu ") {
-                    3
-                } else {
-                    continue;
-                };
+            // "HWiS" in little endian = 0x53695748
+            if sig == 0x5369_5748
+                && size_reading >= size_of::<HwinfoReading>()
+                && num_readings < 8192
+            {
+                let base_bytes = base as *const u8;
+                for i in 0..num_readings {
+                    let Some(entry_off) = i
+                        .checked_mul(size_reading)
+                        .and_then(|o| offset_reading.checked_add(o))
+                    else {
+                        break;
+                    };
+                    let Some(entry_end) = entry_off.checked_add(size_of::<HwinfoReading>()) else {
+                        break;
+                    };
+                    if entry_end > region_size {
+                        break;
+                    }
+                    let ptr = base_bytes.add(entry_off) as *const HwinfoReading;
+                    let reading = std::ptr::read_unaligned(ptr);
+                    if reading.reading_type != 1 {
+                        continue;
+                    }
+                    let val = reading.value;
+                    if !(5.0..130.0).contains(&val) {
+                        continue;
+                    }
+                    let label = cstr_from_bytes(&reading.label_orig);
+                    let lower = label.to_ascii_lowercase();
 
-                match result {
-                    None => result = Some((priority, val as f32)),
-                    Some((best_p, _)) if priority < best_p => result = Some((priority, val as f32)),
-                    _ => {}
+                    let priority = if lower.contains("cpu package")
+                        || lower.contains("tctl/tdie")
+                        || lower.contains("cpu (tdie)")
+                    {
+                        1
+                    } else if lower.contains("core max") || lower.contains("cpu die") {
+                        2
+                    } else if lower == "cpu" || lower.starts_with("cpu ") {
+                        3
+                    } else {
+                        continue;
+                    };
+
+                    match result {
+                        None => result = Some((priority, val as f32)),
+                        Some((best_p, _)) if priority < best_p => {
+                            result = Some((priority, val as f32))
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -856,6 +1302,106 @@ fn read_hwinfo_cpu_temp() -> Option<f32> {
         UnmapViewOfFile(base);
         CloseHandle(handle);
         result.map(|(_, v)| v)
+    }
+}
+
+fn read_hwinfo_gpu_telemetry() -> (Option<f32>, Option<f32>) {
+    unsafe {
+        let mut handle = null_mut();
+        for map_name in ["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"] {
+            let name = to_wide(map_name);
+            let h = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+        if handle.is_null() {
+            return (None, None);
+        }
+        let base = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
+        if base.is_null() {
+            CloseHandle(handle);
+            return (None, None);
+        }
+
+        let region_size = mapped_region_size(base);
+        let mut best_temp: Option<(u8, f32)> = None;
+        let mut best_power: Option<(u8, f32)> = None;
+
+        if region_size >= size_of::<HwinfoHeader>() {
+            let header = std::ptr::read_unaligned(base as *const HwinfoHeader);
+            let sig = header.signature;
+            let offset_reading = header.offset_reading as usize;
+            let size_reading = header.size_reading as usize;
+            let num_readings = header.num_readings as usize;
+
+            if sig == 0x5369_5748
+                && size_reading >= size_of::<HwinfoReading>()
+                && num_readings < 8192
+            {
+                let base_bytes = base as *const u8;
+                for i in 0..num_readings {
+                    let Some(entry_off) = i
+                        .checked_mul(size_reading)
+                        .and_then(|o| offset_reading.checked_add(o))
+                    else {
+                        break;
+                    };
+                    let Some(entry_end) = entry_off.checked_add(size_of::<HwinfoReading>()) else {
+                        break;
+                    };
+                    if entry_end > region_size {
+                        break;
+                    }
+                    let ptr = base_bytes.add(entry_off) as *const HwinfoReading;
+                    let reading = std::ptr::read_unaligned(ptr);
+                    let val = reading.value;
+                    let label = cstr_from_bytes(&reading.label_orig).to_ascii_lowercase();
+
+                    if reading.reading_type == 1 && (5.0..130.0).contains(&val) {
+                        let prio = if label == "gpu temperature" || label.contains("gpu edge") {
+                            1
+                        } else if label.contains("gpu core") || label.contains("gpu thermal diode")
+                        {
+                            2
+                        } else if label.contains("gpu hot spot") || label.contains("gpu hotspot") {
+                            3
+                        } else {
+                            continue;
+                        };
+                        match best_temp {
+                            None => best_temp = Some((prio, val as f32)),
+                            Some((bp, _)) if prio < bp => best_temp = Some((prio, val as f32)),
+                            _ => {}
+                        }
+                    } else if reading.reading_type == 5 && (0.0..=1000.0).contains(&val) {
+                        let prio = if label.contains("total board power")
+                            || label == "gpu power"
+                            || label.contains("gpu power (total)")
+                        {
+                            1
+                        } else if label.contains("gpu asic power")
+                            || label.contains("gpu chip power")
+                            || label.contains("gpu core power")
+                        {
+                            2
+                        } else {
+                            continue;
+                        };
+                        match best_power {
+                            None => best_power = Some((prio, val as f32)),
+                            Some((bp, _)) if prio < bp => best_power = Some((prio, val as f32)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        UnmapViewOfFile(base);
+        CloseHandle(handle);
+        (best_temp.map(|(_, v)| v), best_power.map(|(_, v)| v))
     }
 }
 
@@ -889,6 +1435,11 @@ fn read_coretemp_cpu_temp() -> Option<f32> {
             }
             let base = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size_of::<CoreTempSharedData>());
             if base.is_null() {
+                CloseHandle(handle);
+                continue;
+            }
+            if mapped_region_size(base) < size_of::<CoreTempSharedData>() {
+                UnmapViewOfFile(base);
                 CloseHandle(handle);
                 continue;
             }
@@ -966,22 +1517,40 @@ fn read_afterburner_cpu_temp() -> Option<f32> {
             return None;
         }
 
-        let hdr = std::ptr::read_unaligned(base as *const MahmHeader);
+        let region_size = mapped_region_size(base);
         let mut temp: Option<f32> = None;
 
-        if hdr.signature == 0x4D41_484D
-            && hdr.entry_size as usize >= size_of::<MahmEntry>()
-            && hdr.num_entries < 512
-        {
-            let base_bytes = base as *const u8;
-            for i in 0..hdr.num_entries as usize {
-                let ptr = base_bytes.add(hdr.header_size as usize + i * hdr.entry_size as usize)
-                    as *const MahmEntry;
-                let entry = std::ptr::read_unaligned(ptr);
-                let name = cstr_from_bytes(&entry.src_name).to_ascii_lowercase();
-                if name == "cpu temperature" && (5.0..130.0).contains(&entry.data) {
-                    temp = Some(entry.data);
-                    break;
+        if region_size >= size_of::<MahmHeader>() {
+            let hdr = std::ptr::read_unaligned(base as *const MahmHeader);
+            let header_size = hdr.header_size as usize;
+            let entry_size = hdr.entry_size as usize;
+            let num_entries = hdr.num_entries as usize;
+
+            if hdr.signature == 0x4D41_484D
+                && entry_size >= size_of::<MahmEntry>()
+                && num_entries < 512
+            {
+                let base_bytes = base as *const u8;
+                for i in 0..num_entries {
+                    let Some(entry_off) = i
+                        .checked_mul(entry_size)
+                        .and_then(|o| header_size.checked_add(o))
+                    else {
+                        break;
+                    };
+                    let Some(entry_end) = entry_off.checked_add(size_of::<MahmEntry>()) else {
+                        break;
+                    };
+                    if entry_end > region_size {
+                        break;
+                    }
+                    let ptr = base_bytes.add(entry_off) as *const MahmEntry;
+                    let entry = std::ptr::read_unaligned(ptr);
+                    let name = cstr_from_bytes(&entry.src_name).to_ascii_lowercase();
+                    if name == "cpu temperature" && (5.0..130.0).contains(&entry.data) {
+                        temp = Some(entry.data);
+                        break;
+                    }
                 }
             }
         }
@@ -992,6 +1561,71 @@ fn read_afterburner_cpu_temp() -> Option<f32> {
     }
 }
 
+fn read_afterburner_gpu_telemetry() -> (Option<f32>, Option<f32>) {
+    unsafe {
+        let wide = to_wide("MAHMSharedMemory");
+        let handle = OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr());
+        if handle.is_null() {
+            return (None, None);
+        }
+        let base = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
+        if base.is_null() {
+            CloseHandle(handle);
+            return (None, None);
+        }
+
+        let region_size = mapped_region_size(base);
+        let mut temp: Option<f32> = None;
+        let mut power: Option<f32> = None;
+
+        if region_size >= size_of::<MahmHeader>() {
+            let hdr = std::ptr::read_unaligned(base as *const MahmHeader);
+            let header_size = hdr.header_size as usize;
+            let entry_size = hdr.entry_size as usize;
+            let num_entries = hdr.num_entries as usize;
+
+            if hdr.signature == 0x4D41_484D
+                && entry_size >= size_of::<MahmEntry>()
+                && num_entries < 512
+            {
+                let base_bytes = base as *const u8;
+                for i in 0..num_entries {
+                    let Some(entry_off) = i
+                        .checked_mul(entry_size)
+                        .and_then(|o| header_size.checked_add(o))
+                    else {
+                        break;
+                    };
+                    let Some(entry_end) = entry_off.checked_add(size_of::<MahmEntry>()) else {
+                        break;
+                    };
+                    if entry_end > region_size {
+                        break;
+                    }
+                    let ptr = base_bytes.add(entry_off) as *const MahmEntry;
+                    let entry = std::ptr::read_unaligned(ptr);
+                    let name = cstr_from_bytes(&entry.src_name).to_ascii_lowercase();
+                    if temp.is_none()
+                        && (name == "gpu temperature" || name == "gpu1 temperature")
+                        && (5.0..130.0).contains(&entry.data)
+                    {
+                        temp = Some(entry.data);
+                    } else if power.is_none()
+                        && (name == "gpu power" || name == "gpu1 power")
+                        && (0.0..=1000.0).contains(&entry.data)
+                    {
+                        power = Some(entry.data);
+                    }
+                }
+            }
+        }
+
+        UnmapViewOfFile(base);
+        CloseHandle(handle);
+        (temp, power)
+    }
+}
+
 // ============================================================================
 // Direct Network (iphlpapi GetIfTable) & Disk I/O (ntdll) Trackers
 // ============================================================================
@@ -999,7 +1633,7 @@ fn read_afterburner_cpu_temp() -> Option<f32> {
 struct NetTracker {
     prev: HashMap<u32, (u32, u32)>,
     cur: HashMap<u32, (u32, u32)>,
-    buf: Vec<u8>,
+    buf: Vec<u32>,
     last_time: Instant,
 }
 
@@ -1019,7 +1653,7 @@ impl NetTracker {
     fn snapshot_into_cur(&mut self) {
         self.cur.clear();
         unsafe {
-            let mut size: ULONG = self.buf.len() as ULONG;
+            let mut size: ULONG = (self.buf.len() * size_of::<u32>()) as ULONG;
             let mut status = if size >= 4 {
                 GetIfTable(self.buf.as_mut_ptr() as *mut c_void, &mut size, 0)
             } else {
@@ -1029,16 +1663,18 @@ impl NetTracker {
                 if size < 4 {
                     return;
                 }
-                self.buf.resize(size as usize + 1024, 0);
-                let mut buf_size = self.buf.len() as ULONG;
+                let needed_bytes = size as usize + 1024;
+                self.buf.resize(needed_bytes.div_ceil(size_of::<u32>()), 0);
+                let mut buf_size = (self.buf.len() * size_of::<u32>()) as ULONG;
                 status = GetIfTable(self.buf.as_mut_ptr() as *mut c_void, &mut buf_size, 0);
             }
-            if status != 0 || self.buf.len() < 4 {
+            let byte_len = self.buf.len() * size_of::<u32>();
+            if status != 0 || byte_len < 4 {
                 return;
             }
-            let num_entries = *(self.buf.as_ptr() as *const DWORD) as usize;
-            let rows_ptr = self.buf.as_ptr().add(4) as *const MIB_IFROW;
-            let max_rows = (self.buf.len().saturating_sub(4)) / size_of::<MIB_IFROW>();
+            let num_entries = self.buf[0] as usize;
+            let rows_ptr = (self.buf.as_ptr() as *const u8).add(4) as *const MIB_IFROW;
+            let max_rows = byte_len.saturating_sub(4) / size_of::<MIB_IFROW>();
             let count = num_entries.min(max_rows);
 
             for i in 0..count {
@@ -1158,6 +1794,8 @@ pub struct TelemetryCollector {
     prev_kernel: u64,
     prev_user: u64,
     nvml: Option<NvmlBackend>,
+    dxgi_adapters: Vec<DxgiAdapterInfo>,
+    adl: Option<AdlBackend>,
     pdh: Option<PdhBackend>,
     pawnio: Option<PawnIoCpuTemp>,
     pawnio_needs_admin: bool,
@@ -1182,6 +1820,11 @@ impl TelemetryCollector {
         }
 
         let nvml = unsafe { NvmlBackend::try_init() };
+        let (dxgi_adapters, adl) = if nvml.is_none() {
+            (enumerate_dxgi_adapters(), unsafe { AdlBackend::try_init() })
+        } else {
+            (Vec::new(), None)
+        };
         let (pawnio, pawnio_needs_admin) = match PawnIoCpuTemp::try_init() {
             Ok(p) => (Some(p), false),
             Err(PawnIoInitError::NeedsAdmin) => (None, true),
@@ -1202,6 +1845,8 @@ impl TelemetryCollector {
             prev_kernel: filetime_to_u64(kernel),
             prev_user: filetime_to_u64(user),
             nvml,
+            dxgi_adapters,
+            adl,
             pdh,
             pawnio,
             pawnio_needs_admin,
@@ -1253,7 +1898,7 @@ impl TelemetryCollector {
             snap.cpu_temp_source = "N/A";
         }
 
-        // 5. GPU & VRAM (NVML multi-GPU -> PDH fallback)
+        // 5. GPU & VRAM (NVML multi-GPU -> DXGI + AMD ADL2 / PDH fallback)
         if let Some(nvml) = self.nvml.as_ref() {
             let gpus = nvml.read_all();
             if let Some(first) = gpus.first() {
@@ -1265,6 +1910,105 @@ impl TelemetryCollector {
             }
             snap.gpus = gpus;
             snap.gpu_source = "NVML";
+        } else if !self.dxgi_adapters.is_empty() {
+            let mut gpus = if let Some(pdh) = self.pdh.as_ref() {
+                pdh.read_gpus_for_adapters(&self.dxgi_adapters)
+            } else {
+                self.dxgi_adapters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, a)| GpuSnapshot {
+                        index,
+                        name: a.name.clone(),
+                        vram_total_gb: a.vram_total_gb,
+                        ..Default::default()
+                    })
+                    .collect()
+            };
+
+            let mut used_adl = false;
+            if let Some(adl) = self.adl.as_ref() {
+                let readings = adl.read_all();
+                let mut matched = vec![false; gpus.len()];
+                for r in &readings {
+                    let r_norm = r.name.to_ascii_lowercase();
+                    // First try name match among AMD DXGI adapters
+                    let target_idx = gpus
+                        .iter()
+                        .enumerate()
+                        .find(|(i, g)| {
+                            !matched[*i]
+                                && self
+                                    .dxgi_adapters
+                                    .get(*i)
+                                    .is_some_and(|a| a.vendor_id == AMD_VENDOR_ID as u32)
+                                && !r_norm.is_empty()
+                                && (g.name.to_ascii_lowercase().contains(&r_norm)
+                                    || r_norm.contains(&g.name.to_ascii_lowercase()))
+                        })
+                        .map(|(i, _)| i)
+                        .or_else(|| {
+                            // Positional fallback among AMD DXGI adapters
+                            gpus.iter()
+                                .enumerate()
+                                .find(|(i, _)| {
+                                    !matched[*i]
+                                        && self
+                                            .dxgi_adapters
+                                            .get(*i)
+                                            .is_some_and(|a| a.vendor_id == AMD_VENDOR_ID as u32)
+                                })
+                                .map(|(i, _)| i)
+                        });
+                    if let Some(i) = target_idx {
+                        matched[i] = true;
+                        if r.temp_c.is_some() {
+                            gpus[i].temp_c = r.temp_c;
+                            used_adl = true;
+                        }
+                        if r.power_w.is_some() {
+                            gpus[i].power_w = r.power_w;
+                            used_adl = true;
+                        }
+                        if gpus[i].usage_pct.is_none() && r.usage_pct.is_some() {
+                            gpus[i].usage_pct = r.usage_pct;
+                            used_adl = true;
+                        }
+                    }
+                }
+            }
+
+            // Fallback to HWiNFO64 / MSI Afterburner shared memory if primary GPU still lacks temp/power
+            if let Some(first) = gpus.first_mut() {
+                if first.temp_c.is_none() || first.power_w.is_none() {
+                    let (ht, hp) = read_hwinfo_gpu_telemetry();
+                    if first.temp_c.is_none() {
+                        first.temp_c = ht;
+                    }
+                    if first.power_w.is_none() {
+                        first.power_w = hp;
+                    }
+                }
+                if first.temp_c.is_none() || first.power_w.is_none() {
+                    let (at, ap) = read_afterburner_gpu_telemetry();
+                    if first.temp_c.is_none() {
+                        first.temp_c = at;
+                    }
+                    if first.power_w.is_none() {
+                        first.power_w = ap;
+                    }
+                }
+            }
+
+            if let Some(first) = gpus.first() {
+                snap.gpu_usage_pct = first.usage_pct;
+                snap.vram_used_gb = first.vram_used_gb;
+                snap.vram_total_gb = first.vram_total_gb;
+                snap.gpu_temp_c = first.temp_c;
+                snap.gpu_power_w = first.power_w;
+            }
+            snap.gpus = gpus;
+            snap.gpu_source = if used_adl { "ADL+DXGI" } else { "DXGI+PDH" };
         } else if let Some(pdh) = self.pdh.as_ref() {
             let (gpu_pct, vram_used) = pdh.read_gpu_fallback();
             snap.gpu_usage_pct = gpu_pct;
@@ -1385,5 +2129,52 @@ mod tests {
         println!("Live telemetry snapshot: {:#?}", snap);
         assert!(snap.ram_total_gb > 0.0, "RAM total should be > 0");
         assert!(snap.cpu_usage_pct >= 0.0 && snap.cpu_usage_pct <= 100.0);
+    }
+
+    #[test]
+    fn dxgi_and_adl_struct_layouts_and_live_probe() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<DxgiAdapterDesc1>(), 312);
+        assert_eq!(size_of::<AdlAdapterInfo>(), 1572);
+
+        let adapters = enumerate_dxgi_adapters();
+        assert!(!adapters.is_empty(), "DXGI should detect at least 1 hardware GPU");
+        let first = &adapters[0];
+        assert!(!first.name.is_empty());
+        assert!(first.luid_tag.starts_with("luid_0x"));
+        assert!(first.vram_total_gb.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn pdh_luid_matching_separates_multi_gpu() {
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let util_items = vec![
+            (
+                "pid_100_luid_0x00000000_0x00012A4B_phys_0_eng_0_engtype_3D".to_string(),
+                42.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00012A4B_phys_0_eng_0_engtype_3D".to_string(),
+                10.0,
+            ),
+            (
+                "pid_300_luid_0x00000000_0x00009999_phys_0_eng_0_engtype_3D".to_string(),
+                5.0,
+            ),
+        ];
+        let vram_items = vec![
+            ("luid_0x00000000_0x00012A4B_phys_0".to_string(), 6.5 * gb),
+            ("luid_0x00000000_0x00009999_phys_0".to_string(), 0.5 * gb),
+        ];
+
+        let (u0, v0) =
+            extract_gpu_metrics_for_luid(&util_items, &vram_items, "luid_0x00000000_0x00012a4b");
+        assert_eq!(u0, Some(52.5));
+        assert!((v0.unwrap() - 6.5).abs() < 0.01);
+
+        let (u1, v1) =
+            extract_gpu_metrics_for_luid(&util_items, &vram_items, "luid_0x00000000_0x00009999");
+        assert_eq!(u1, Some(5.0));
+        assert!((v1.unwrap() - 0.5).abs() < 0.01);
     }
 }

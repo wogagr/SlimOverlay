@@ -172,9 +172,7 @@ pub struct OverlayRenderer {
     font_family: *mut GpFontFamily,
     string_format: *mut GpStringFormat,
     measure_dc: HDC,
-    bar_surface: CachedSurface,
-    graph_surface: CachedSurface,
-    drives_surface: CachedSurface,
+    surfaces: HashMap<usize, CachedSurface>,
     font_cache: HashMap<(u16, bool), *mut GpFont>,
 }
 
@@ -208,6 +206,8 @@ impl OverlayRenderer {
 
             let mut generic_fmt = null_mut();
             let mut string_format = null_mut();
+            // Note: GdipStringFormatGetGenericTypographic returns a GDI+ shared singleton
+            // that must not be freed; we clone it and only delete our clone in Drop.
             if GdipStringFormatGetGenericTypographic(&mut generic_fmt) == 0
                 && !generic_fmt.is_null()
             {
@@ -229,11 +229,15 @@ impl OverlayRenderer {
                 font_family,
                 string_format,
                 measure_dc,
-                bar_surface: CachedSurface::new(),
-                graph_surface: CachedSurface::new(),
-                drives_surface: CachedSurface::new(),
+                surfaces: HashMap::with_capacity(6),
                 font_cache: HashMap::with_capacity(8),
             })
+        }
+    }
+
+    pub fn release_surface(&mut self, hwnd: HWND) {
+        if !hwnd.is_null() {
+            self.surfaces.remove(&(hwnd as usize));
         }
     }
 
@@ -371,7 +375,12 @@ impl OverlayRenderer {
             }
 
             let width = total_w.ceil() as i32;
-            let Some(draw_dc) = self.bar_surface.ensure(screen_dc, width, height) else {
+            let Some(draw_dc) = self
+                .surfaces
+                .entry(hwnd as usize)
+                .or_insert_with(CachedSurface::new)
+                .ensure(screen_dc, width, height)
+            else {
                 ReleaseDC(null_mut(), screen_dc);
                 return None;
             };
@@ -588,7 +597,12 @@ impl OverlayRenderer {
             }
 
             let screen_dc = GetDC(null_mut());
-            let Some(mem_dc) = self.graph_surface.ensure(screen_dc, width, height) else {
+            let Some(mem_dc) = self
+                .surfaces
+                .entry(hwnd as usize)
+                .or_insert_with(CachedSurface::new)
+                .ensure(screen_dc, width, height)
+            else {
                 ReleaseDC(null_mut(), screen_dc);
                 return None;
             };
@@ -1389,7 +1403,12 @@ impl OverlayRenderer {
             let mon_w = monitor.rect.right - monitor.rect.left;
             let width = (content_w.ceil() as i32).max(anchor_w).min(mon_w);
             let height = (42.0 * scale).round() as i32;
-            let Some(draw_dc) = self.drives_surface.ensure(screen_dc, width, height) else {
+            let Some(draw_dc) = self
+                .surfaces
+                .entry(hwnd as usize)
+                .or_insert_with(CachedSurface::new)
+                .ensure(screen_dc, width, height)
+            else {
                 ReleaseDC(null_mut(), screen_dc);
                 return hitboxes;
             };
@@ -1618,6 +1637,7 @@ impl OverlayRenderer {
 
 impl Drop for OverlayRenderer {
     fn drop(&mut self) {
+        self.surfaces.clear();
         unsafe {
             for &font in self.font_cache.values() {
                 GdipDeleteFont(font);
@@ -2137,5 +2157,83 @@ fn format_uptime(secs: u64) -> String {
         format!("{}d {:02}h {:02}m", days, hours, mins)
     } else {
         format!("{:02}h {:02}m {:02}s", hours, mins, rem_s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_storage_and_uptime_formatting() {
+        assert_eq!(format_rate(0.0), "   0K");
+        assert_eq!(format_rate(512.0 * 1024.0), " 512K");
+        assert_eq!(format_rate(12.5 * 1024.0 * 1024.0), "12.5M");
+        assert_eq!(format_rate(250.0 * 1024.0 * 1024.0), " 250M");
+        assert_eq!(format_rate(2.5 * 1024.0 * 1024.0 * 1024.0), " 2.5G");
+        assert_eq!(format_rate_compact(1024.0 * 1024.0), "1.0M/s");
+
+        assert_eq!(format_storage_gb(42.3), "42.3G");
+        assert_eq!(format_storage_gb(512.4), "512G");
+        assert_eq!(format_storage_gb(2048.0), "2.0T");
+
+        assert_eq!(format_uptime(3661), "01h 01m 01s");
+        assert_eq!(format_uptime(90_061), "1d 01h 01m");
+    }
+
+    #[test]
+    fn build_groups_respects_modes_and_multi_gpu() {
+        let mut snap = TelemetrySnapshot::default();
+        snap.cpu_usage_pct = 25.0;
+        snap.cpu_temp_c = Some(55.0);
+        snap.cpu_power_w = Some(65.0);
+        snap.ram_used_gb = 16.0;
+        snap.ram_total_gb = 64.0;
+        snap.ram_usage_pct = 25.0;
+        snap.gpus = vec![
+            GpuSnapshot {
+                index: 0,
+                name: "GPU 0".to_string(),
+                usage_pct: Some(40.0),
+                vram_used_gb: Some(4.0),
+                vram_total_gb: Some(16.0),
+                temp_c: Some(60.0),
+                power_w: Some(120.0),
+            },
+            GpuSnapshot {
+                index: 1,
+                name: "GPU 1".to_string(),
+                usage_pct: Some(10.0),
+                vram_used_gb: Some(1.0),
+                vram_total_gb: Some(8.0),
+                temp_c: Some(45.0),
+                power_w: Some(30.0),
+            },
+        ];
+
+        let mut cfg = AppConfig::default();
+        cfg.gpu_selection = GpuSelection::All;
+        cfg.power_mode = PowerDisplayMode::Full;
+        // CPU + RAM + (GPU0 + VRAM0) + (GPU1 + VRAM1) + NET + DSK + PWR = 9
+        let groups = build_groups(&snap, &cfg);
+        assert_eq!(groups.len(), 9);
+        assert!(groups[0].template.contains("999W"));
+        assert!(groups.last().unwrap().template.starts_with("PWR"));
+
+        cfg.gpu_selection = GpuSelection::Single(1);
+        cfg.power_mode = PowerDisplayMode::TotalOnly;
+        cfg.show_net = false;
+        cfg.show_disk = false;
+        // CPU + RAM + GPU + VRAM + PWR = 5
+        let groups_single = build_groups(&snap, &cfg);
+        assert_eq!(groups_single.len(), 5);
+        assert!(!groups_single[0].template.contains("999W"));
+
+        cfg.power_mode = PowerDisplayMode::Off;
+        cfg.compact = true;
+        // CPU + RAM + GPU + VRAM = 4
+        let groups_off = build_groups(&snap, &cfg);
+        assert_eq!(groups_off.len(), 4);
+        assert!(groups_off[0].template.starts_with("C "));
     }
 }

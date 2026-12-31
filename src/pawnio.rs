@@ -74,6 +74,38 @@ fn detect_cpu_vendor() -> CpuVendor {
     }
 }
 
+pub(crate) unsafe fn load_pawnio_dll() -> HMODULE {
+    let h = load_system_dll("PawnIOLib.dll");
+    if !h.is_null() {
+        return h;
+    }
+
+    let mut tried_default = false;
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let path = std::path::PathBuf::from(pf)
+            .join("PawnIO")
+            .join("PawnIOLib.dll");
+        if let Some(s) = path.to_str() {
+            if s.eq_ignore_ascii_case("C:\\Program Files\\PawnIO\\PawnIOLib.dll") {
+                tried_default = true;
+            }
+            let h = load_dll_from_path(s);
+            if !h.is_null() {
+                return h;
+            }
+        }
+    }
+
+    if !tried_default {
+        let h = load_dll_from_path("C:\\Program Files\\PawnIO\\PawnIOLib.dll");
+        if !h.is_null() {
+            return h;
+        }
+    }
+
+    null_mut()
+}
+
 impl PawnIoCpuTemp {
     pub fn try_init() -> Result<Self, PawnIoInitError> {
         let vendor = detect_cpu_vendor();
@@ -82,19 +114,7 @@ impl PawnIoCpuTemp {
         }
 
         unsafe {
-            let candidates = [
-                "PawnIOLib.dll",
-                "C:\\Program Files\\PawnIO\\PawnIOLib.dll",
-            ];
-            let mut module = null_mut();
-            for path in candidates {
-                let w = to_wide(path);
-                let h = LoadLibraryW(w.as_ptr());
-                if !h.is_null() {
-                    module = h;
-                    break;
-                }
-            }
+            let module = load_pawnio_dll();
             if module.is_null() {
                 return Err(PawnIoInitError::NotInstalled);
             }
