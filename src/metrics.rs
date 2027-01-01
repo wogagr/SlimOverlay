@@ -657,12 +657,21 @@ struct AdlPmLogDataOutput {
     sensors: [AdlSingleSensorData; ADL_PMLOG_MAX_SENSORS],
 }
 
+#[repr(C)]
+struct AdlMemoryInfo {
+    i_memory_size: i64,
+    str_memory_type: [u8; ADL_MAX_PATH],
+    i_memory_bandwidth: i64,
+}
+
 type FnAdlMalloc = unsafe extern "system" fn(i32) -> *mut c_void;
 type FnAdl2MainControlCreate = unsafe extern "C" fn(FnAdlMalloc, i32, *mut *mut c_void) -> i32;
 type FnAdl2MainControlDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnAdl2AdapterNumberOfAdaptersGet = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
 type FnAdl2AdapterAdapterInfoGet =
     unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32;
+type FnAdl2AdapterMemoryInfoGet =
+    unsafe extern "C" fn(*mut c_void, i32, *mut AdlMemoryInfo) -> i32;
 type FnAdl2NewQueryPmLogDataGet =
     unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmLogDataOutput) -> i32;
 
@@ -674,10 +683,12 @@ unsafe extern "system" fn adl_malloc_cb(size: i32) -> *mut c_void {
 struct AdlDevice {
     adapter_index: i32,
     name: String,
+    vram_total_gb: Option<f32>,
 }
 
 struct AdlReading {
     name: String,
+    vram_total_gb: Option<f32>,
     usage_pct: Option<f32>,
     temp_c: Option<f32>,
     power_w: Option<f32>,
@@ -729,6 +740,9 @@ impl AdlBackend {
             }
         };
 
+        let get_mem_info: Option<FnAdl2AdapterMemoryInfoGet> =
+            load_fn(b"ADL2_Adapter_MemoryInfo_Get\0").map(|p| std::mem::transmute(p));
+
         let mut context: *mut c_void = null_mut();
         if create(adl_malloc_cb, 1, &mut context) != 0 || context.is_null() {
             FreeLibrary(module);
@@ -751,6 +765,7 @@ impl AdlBackend {
             return None;
         }
 
+        let gb = 1024.0 * 1024.0 * 1024.0;
         let mut devices = Vec::new();
         let mut seen_bdf: Vec<(i32, i32, i32)> = Vec::new();
         for info in &infos {
@@ -766,9 +781,18 @@ impl AdlBackend {
             }
             seen_bdf.push(bdf);
             let name = cstr_from_bytes(&info.str_adapter_name).trim().to_string();
+            let vram_total_gb = get_mem_info.and_then(|gm| {
+                let mut mem: AdlMemoryInfo = zeroed();
+                if gm(context, info.i_adapter_index, &mut mem) == 0 && mem.i_memory_size > 0 {
+                    Some((mem.i_memory_size as f64 / gb) as f32)
+                } else {
+                    None
+                }
+            });
             devices.push(AdlDevice {
                 adapter_index: info.i_adapter_index,
                 name,
+                vram_total_gb,
             });
         }
 
@@ -826,6 +850,7 @@ impl AdlBackend {
 
                 out.push(AdlReading {
                     name: dev.name.clone(),
+                    vram_total_gb: dev.vram_total_gb,
                     usage_pct,
                     temp_c,
                     power_w,
@@ -1043,8 +1068,13 @@ impl PdhBackend {
             .iter()
             .enumerate()
             .map(|(index, adapter)| {
-                let (usage_pct, vram_used_gb) =
+                let (mut usage_pct, mut vram_used_gb) =
                     extract_gpu_metrics_for_luid(&util_items, &vram_items, &adapter.luid_tag);
+                if adapters.len() == 1 && usage_pct.is_none() && vram_used_gb.is_none() {
+                    let (u, v) = extract_gpu_metrics_for_luid(&util_items, &vram_items, "");
+                    usage_pct = u;
+                    vram_used_gb = v;
+                }
                 GpuSnapshot {
                     index,
                     name: adapter.name.clone(),
@@ -1962,6 +1992,10 @@ impl TelemetryCollector {
                         });
                     if let Some(i) = target_idx {
                         matched[i] = true;
+                        if gpus[i].vram_total_gb.is_none() && r.vram_total_gb.is_some() {
+                            gpus[i].vram_total_gb = r.vram_total_gb;
+                            used_adl = true;
+                        }
                         if r.temp_c.is_some() {
                             gpus[i].temp_c = r.temp_c;
                             used_adl = true;
@@ -2010,19 +2044,36 @@ impl TelemetryCollector {
             snap.gpus = gpus;
             snap.gpu_source = if used_adl { "ADL+DXGI" } else { "DXGI+PDH" };
         } else if let Some(pdh) = self.pdh.as_ref() {
-            let (gpu_pct, vram_used) = pdh.read_gpu_fallback();
+            let (mut gpu_pct, vram_used) = pdh.read_gpu_fallback();
+            let adl_first = self.adl.as_ref().and_then(|a| a.read_all().into_iter().next());
+            let (name, vram_total, temp_c, power_w, source) = if let Some(r) = adl_first {
+                if gpu_pct.is_none() {
+                    gpu_pct = r.usage_pct;
+                }
+                let n = if r.name.is_empty() {
+                    "GPU 0".to_string()
+                } else {
+                    r.name
+                };
+                (n, r.vram_total_gb, r.temp_c, r.power_w, "ADL+PDH")
+            } else {
+                ("GPU 0".to_string(), None, None, None, "PDH")
+            };
             snap.gpu_usage_pct = gpu_pct;
             snap.vram_used_gb = vram_used;
+            snap.vram_total_gb = vram_total;
+            snap.gpu_temp_c = temp_c;
+            snap.gpu_power_w = power_w;
             snap.gpus.push(GpuSnapshot {
                 index: 0,
-                name: "GPU 0".to_string(),
+                name,
                 usage_pct: gpu_pct,
                 vram_used_gb: vram_used,
-                vram_total_gb: None,
-                temp_c: None,
-                power_w: None,
+                vram_total_gb: vram_total,
+                temp_c,
+                power_w,
             });
-            snap.gpu_source = "PDH";
+            snap.gpu_source = source;
         } else {
             snap.gpu_source = "N/A";
         }
@@ -2136,6 +2187,7 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<DxgiAdapterDesc1>(), 312);
         assert_eq!(size_of::<AdlAdapterInfo>(), 1572);
+        assert_eq!(size_of::<AdlMemoryInfo>(), 272);
 
         let adapters = enumerate_dxgi_adapters();
         assert!(!adapters.is_empty(), "DXGI should detect at least 1 hardware GPU");
