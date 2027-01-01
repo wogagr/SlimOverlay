@@ -571,6 +571,22 @@ fn filter_dxgi_adapters(raw: Vec<DxgiAdapterInfo>) -> Vec<DxgiAdapterInfo> {
     adapters
 }
 
+fn has_live_gpu_telemetry(g: &GpuSnapshot) -> bool {
+    g.usage_pct.is_some()
+        || g.temp_c.is_some()
+        || g.power_w.is_some()
+        || g.vram_used_gb.is_some_and(|v| v > 0.001)
+}
+
+fn prune_inactive_gpus(gpus: &mut Vec<GpuSnapshot>) {
+    if gpus.len() > 1 && gpus.iter().any(has_live_gpu_telemetry) {
+        gpus.retain(has_live_gpu_telemetry);
+        for (i, g) in gpus.iter_mut().enumerate() {
+            g.index = i;
+        }
+    }
+}
+
 fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
     let mut adapters = Vec::new();
     let mut seen_luids: Vec<(i32, u32)> = Vec::new();
@@ -2095,6 +2111,8 @@ impl TelemetryCollector {
                 }
             }
 
+            prune_inactive_gpus(&mut gpus);
+
             if let Some(first) = gpus.first() {
                 snap.gpu_usage_pct = first.usage_pct;
                 snap.vram_used_gb = first.vram_used_gb;
@@ -2333,5 +2351,59 @@ mod tests {
         ]);
         assert_eq!(igpu_only.len(), 1);
         assert_eq!(igpu_only[0].name, "AMD Radeon(TM) Graphics");
+    }
+
+    #[test]
+    fn prune_inactive_gpus_drops_phantom_entries_without_values() {
+        let real_amd = GpuSnapshot {
+            index: 0,
+            name: "AMD Radeon RX 9070 XT".to_string(),
+            usage_pct: Some(15.0),
+            vram_used_gb: Some(4.2),
+            vram_total_gb: Some(16.0),
+            temp_c: Some(52.0),
+            power_w: Some(85.0),
+        };
+        let phantom_none = GpuSnapshot {
+            index: 1,
+            name: "Phantom GPU".to_string(),
+            vram_total_gb: Some(2.0),
+            ..Default::default()
+        };
+        let phantom_zero = GpuSnapshot {
+            index: 2,
+            name: "Idle Ghost".to_string(),
+            vram_used_gb: Some(0.0),
+            vram_total_gb: Some(0.5),
+            ..Default::default()
+        };
+
+        let mut gpus = vec![real_amd.clone(), phantom_none.clone(), phantom_zero];
+        prune_inactive_gpus(&mut gpus);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "AMD Radeon RX 9070 XT");
+
+        // Real secondary GPU with active telemetry is kept and re-indexed
+        let real_second = GpuSnapshot {
+            index: 2,
+            name: "Secondary GPU".to_string(),
+            usage_pct: Some(0.0),
+            vram_used_gb: Some(0.4),
+            vram_total_gb: Some(8.0),
+            temp_c: None,
+            power_w: None,
+        };
+        let mut dual = vec![real_amd, phantom_none, real_second];
+        prune_inactive_gpus(&mut dual);
+        assert_eq!(dual.len(), 2);
+        assert_eq!(dual[0].index, 0);
+        assert_eq!(dual[1].index, 1);
+        assert_eq!(dual[1].name, "Secondary GPU");
+
+        // Single GPU with no values is never removed
+        let mut single = vec![GpuSnapshot::default()];
+        prune_inactive_gpus(&mut single);
+        assert_eq!(single.len(), 1);
     }
 }
