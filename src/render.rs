@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -83,7 +84,7 @@ struct Span {
 }
 
 struct Group {
-    template: &'static str,
+    template: Cow<'static, str>,
     spans: Vec<Span>,
     bar_pct: Option<f32>,
 }
@@ -174,6 +175,7 @@ pub struct OverlayRenderer {
     measure_dc: HDC,
     surfaces: HashMap<usize, CachedSurface>,
     font_cache: HashMap<(u16, bool), *mut GpFont>,
+    pc_name: String,
 }
 
 impl OverlayRenderer {
@@ -231,6 +233,7 @@ impl OverlayRenderer {
                 measure_dc,
                 surfaces: HashMap::with_capacity(6),
                 font_cache: HashMap::with_capacity(8),
+                pc_name: get_computer_name(),
             })
         }
     }
@@ -275,7 +278,7 @@ impl OverlayRenderer {
             let user_scale = (cfg.ui_scale_pct.clamp(75, 250) as f32) / 100.0;
             let scale = dpi_scale * user_scale;
 
-            let groups = build_groups(snap, cfg);
+            let groups = build_groups(snap, cfg, &self.pc_name);
 
             // Title bar height calculation: cap to title bar at 100% scale,
             // allow growing larger freely when the user chooses a higher scale.
@@ -1758,11 +1761,26 @@ fn format_rate(bytes_per_sec: f64) -> String {
     }
 }
 
-fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
+fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig, pc_name: &str) -> Vec<Group> {
     let compact = cfg.compact;
     let show_mem_bars = cfg.show_mem_bars;
     let label_col = argb(255, 148, 163, 184); // slate-400
     let dim_col = argb(255, 100, 116, 139); // slate-500
+
+    let mut groups: Vec<Group> = Vec::with_capacity(10);
+
+    // Optional Group 0: PC Name
+    if cfg.show_pc_name && !pc_name.is_empty() {
+        groups.push(Group {
+            template: Cow::Owned(pc_name.to_string()),
+            bar_pct: None,
+            spans: vec![Span {
+                text: pc_name.to_string(),
+                color: argb(255, 56, 189, 248), // sky cyan
+                bold: true,
+            }],
+        });
+    }
 
     let fmt_temp = |t: Option<f32>| match t {
         Some(v) => format!("{:3.0}°C", v),
@@ -1807,12 +1825,12 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         });
     }
     let cpu_group = Group {
-        template: match (compact, show_per_device_power) {
+        template: Cow::Borrowed(match (compact, show_per_device_power) {
             (true, true) => "C 100% 100°C 999W",
             (true, false) => "C 100% 100°C",
             (false, true) => "CPU 100% 100°C 999W",
             (false, false) => "CPU 100% 100°C",
-        },
+        }),
         bar_pct: None,
         spans: cpu_spans,
     };
@@ -1837,7 +1855,7 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         (false, false) => "RAM 99.9/99G",
     };
     let ram_group = Group {
-        template: ram_template,
+        template: Cow::Borrowed(ram_template),
         bar_pct: if show_mem_bars {
             Some(snap.ram_usage_pct)
         } else {
@@ -1857,7 +1875,8 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
         ],
     };
 
-    let mut groups = vec![cpu_group, ram_group];
+    groups.push(cpu_group);
+    groups.push(ram_group);
 
     // Group 3 & 4: GPU Usage + Temp (+ optional Power) & VRAM (supports single or multi-GPU)
     let fallback_gpu = GpuSnapshot {
@@ -1941,7 +1960,7 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
             });
         }
         groups.push(Group {
-            template: gpu_template,
+            template: Cow::Borrowed(gpu_template),
             bar_pct: None,
             spans: gpu_spans,
         });
@@ -1992,7 +2011,7 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
             (false, false, false) => "VRAM 99.9/99G",
         };
         groups.push(Group {
-            template: vram_template,
+            template: Cow::Borrowed(vram_template),
             bar_pct: if show_mem_bars { Some(vram_pct) } else { None },
             spans: vec![
                 Span {
@@ -2024,11 +2043,11 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
             argb(255, 148, 163, 184) // muted when idle
         };
         groups.push(Group {
-            template: if compact {
+            template: Cow::Borrowed(if compact {
                 "N ↓99.9M ↑99.9M"
             } else {
                 "NET ↓99.9M ↑99.9M"
-            },
+            }),
             bar_pct: None,
             spans: vec![
                 Span {
@@ -2061,7 +2080,7 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
             argb(255, 148, 163, 184) // muted when idle
         };
         groups.push(Group {
-            template: if compact { "D 99.9M/s" } else { "DSK 99.9M/s" },
+            template: Cow::Borrowed(if compact { "D 99.9M/s" } else { "DSK 99.9M/s" }),
             bar_pct: None,
             spans: vec![
                 Span {
@@ -2114,7 +2133,7 @@ fn build_groups(snap: &TelemetrySnapshot, cfg: &AppConfig) -> Vec<Group> {
             power_col
         };
         groups.push(Group {
-            template: if compact { "P 9999W" } else { "PWR 9999W" },
+            template: Cow::Borrowed(if compact { "P 9999W" } else { "PWR 9999W" }),
             bar_pct: None,
             spans: vec![
                 Span {
@@ -2215,24 +2234,36 @@ mod tests {
         cfg.gpu_selection = GpuSelection::All;
         cfg.power_mode = PowerDisplayMode::Full;
         // CPU + RAM + (GPU0 + VRAM0) + (GPU1 + VRAM1) + NET + DSK + PWR = 9
-        let groups = build_groups(&snap, &cfg);
+        let groups = build_groups(&snap, &cfg, "AMD-PC");
         assert_eq!(groups.len(), 9);
         assert!(groups[0].template.contains("999W"));
         assert!(groups.last().unwrap().template.starts_with("PWR"));
 
+        // Enabling show_pc_name prepends the PC name as the first group
+        cfg.show_pc_name = true;
+        let groups_with_pc = build_groups(&snap, &cfg, "AMD-PC");
+        assert_eq!(groups_with_pc.len(), 10);
+        assert_eq!(groups_with_pc[0].template.as_ref(), "AMD-PC");
+        assert_eq!(groups_with_pc[0].spans[0].text, "AMD-PC");
+
+        // Empty PC name does not add an empty group
+        let groups_empty_pc = build_groups(&snap, &cfg, "");
+        assert_eq!(groups_empty_pc.len(), 9);
+
+        cfg.show_pc_name = false;
         cfg.gpu_selection = GpuSelection::Single(1);
         cfg.power_mode = PowerDisplayMode::TotalOnly;
         cfg.show_net = false;
         cfg.show_disk = false;
         // CPU + RAM + GPU + VRAM + PWR = 5
-        let groups_single = build_groups(&snap, &cfg);
+        let groups_single = build_groups(&snap, &cfg, "AMD-PC");
         assert_eq!(groups_single.len(), 5);
         assert!(!groups_single[0].template.contains("999W"));
 
         cfg.power_mode = PowerDisplayMode::Off;
         cfg.compact = true;
         // CPU + RAM + GPU + VRAM = 4
-        let groups_off = build_groups(&snap, &cfg);
+        let groups_off = build_groups(&snap, &cfg, "AMD-PC");
         assert_eq!(groups_off.len(), 4);
         assert!(groups_off[0].template.starts_with("C "));
     }

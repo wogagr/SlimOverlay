@@ -46,6 +46,7 @@ impl PowerDisplayMode {
 pub struct AppConfig {
     pub visible: bool,
     pub compact: bool,
+    pub show_pc_name: bool,
     pub show_mem_bars: bool,
     pub show_net: bool,
     pub show_disk: bool,
@@ -80,6 +81,7 @@ impl Default for AppConfig {
         Self {
             visible: true,
             compact: false,
+            show_pc_name: false,
             show_mem_bars: true,
             show_net: true,
             show_disk: true,
@@ -168,6 +170,11 @@ impl AppConfig {
                     "compact" => {
                         if let Ok(b) = v.parse::<bool>() {
                             cfg.compact = b;
+                        }
+                    }
+                    "show_pc_name" => {
+                        if let Ok(b) = v.parse::<bool>() {
+                            cfg.show_pc_name = b;
                         }
                     }
                     "show_mem_bars" => {
@@ -337,8 +344,8 @@ impl AppConfig {
             GpuSelection::Single(idx) => idx.to_string(),
         };
         format!(
-            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\npower_mode={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nshow_drives_bar={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nui_scale_pct={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\ngpu={}\nrgb_preset={}\nrgb_brightness={}\n",
-            self.visible, self.compact, self.show_mem_bars, self.show_net, self.show_disk, self.power_mode.as_str(), self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.show_drives_bar, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.ui_scale_pct, self.right_offset_px, self.refresh_ms, mon_str, gpu_str, rgb_str, self.rgb_brightness
+            "# Slim Overlay 2 portable configuration\nvisible={}\ncompact={}\nshow_pc_name={}\nshow_mem_bars={}\nshow_net={}\nshow_disk={}\npower_mode={}\nshow_graph={}\ngraph_always_on_top={}\ngraph_separate={}\ngraph_cpu={}\ngraph_ram={}\ngraph_gpu={}\ngraph_vram={}\ngraph_net_in={}\ngraph_net_out={}\ngraph_disk_read={}\ngraph_disk_write={}\nshow_info_card={}\nshow_drives_bar={}\nhide_on_hover={}\nalways_show_all_taskbar_icons={}\nopacity={}\nui_scale_pct={}\nright_offset_px={}\nrefresh_ms={}\nmonitors={}\ngpu={}\nrgb_preset={}\nrgb_brightness={}\n",
+            self.visible, self.compact, self.show_pc_name, self.show_mem_bars, self.show_net, self.show_disk, self.power_mode.as_str(), self.show_graph, self.graph_always_on_top, self.graph_separate, self.graph_cpu, self.graph_ram, self.graph_gpu, self.graph_vram, self.graph_net_in, self.graph_net_out, self.graph_disk_read, self.graph_disk_write, self.show_info_card, self.show_drives_bar, self.hide_on_hover, self.always_show_all_taskbar_icons, self.opacity, self.ui_scale_pct, self.right_offset_px, self.refresh_ms, mon_str, gpu_str, rgb_str, self.rgb_brightness
         )
     }
 
@@ -358,6 +365,7 @@ mod tests {
     fn default_ini_roundtrip() {
         let mut cfg = AppConfig::default();
         cfg.compact = true;
+        cfg.show_pc_name = true;
         cfg.power_mode = PowerDisplayMode::TotalOnly;
         cfg.show_graph = true;
         cfg.graph_net_in = true;
@@ -370,6 +378,7 @@ mod tests {
 
         let parsed = AppConfig::parse_ini(&cfg.to_ini());
         assert_eq!(parsed.compact, cfg.compact);
+        assert_eq!(parsed.show_pc_name, true);
         assert_eq!(parsed.power_mode, PowerDisplayMode::TotalOnly);
         assert_eq!(parsed.show_graph, true);
         assert_eq!(parsed.graph_net_in, true);

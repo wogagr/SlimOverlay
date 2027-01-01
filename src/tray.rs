@@ -36,6 +36,7 @@ pub const CMD_GRAPH_DISK_WRITE: usize = 2083;
 pub const CMD_TOGGLE_INFO_CARD: usize = 2084;
 pub const CMD_TOGGLE_DRIVES_BAR: usize = 2085;
 pub const CMD_GPU_ALL: usize = 2086;
+pub const CMD_TOGGLE_PC_NAME: usize = 2087;
 pub const CMD_GPU_SINGLE_BASE: usize = 2100;
 pub const CMD_GPU_SINGLE_MAX: usize = 2107;
 pub const CMD_OFFSET_DEFAULT: usize = 2010;
@@ -219,6 +220,7 @@ pub fn show_tray_context_menu(
 
         add_item(menu, CMD_TOGGLE_VISIBLE, "Show Overlay", cfg.visible);
         add_item(menu, CMD_TOGGLE_COMPACT, "Compact Mode", cfg.compact);
+        add_item(menu, CMD_TOGGLE_PC_NAME, "Show PC Name", cfg.show_pc_name);
         add_item(
             menu,
             CMD_TOGGLE_MEM_BARS,

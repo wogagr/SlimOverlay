@@ -885,6 +885,7 @@ extern "system" {
     pub fn GetDriveTypeW(lpRootPathName: *const u16) -> UINT;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     pub fn GetTickCount64() -> u64;
+    pub fn GetComputerNameW(lpBuffer: *mut u16, nSize: *mut DWORD) -> BOOL;
     pub fn GetDiskFreeSpaceExW(
         lpDirectoryName: *const u16,
         lpFreeBytesAvailableToCaller: *mut u64,
@@ -1001,6 +1002,20 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn get_computer_name() -> String {
+    let mut buf = [0u16; 64];
+    let mut len: DWORD = buf.len() as DWORD;
+    let raw = unsafe {
+        if GetComputerNameW(buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+            let n = (len as usize).min(buf.len());
+            String::from_utf16_lossy(&buf[..n])
+        } else {
+            std::env::var("COMPUTERNAME").unwrap_or_default()
+        }
+    };
+    raw.trim().chars().take(24).collect()
 }
 
 /// Loads a system DLL strictly from System32 (never from the executable directory or CWD).

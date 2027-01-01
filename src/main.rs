@@ -996,6 +996,11 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 state.config.save();
                                 update_overlay(state);
                             }
+                            CMD_TOGGLE_PC_NAME => {
+                                state.config.show_pc_name = !state.config.show_pc_name;
+                                state.config.save();
+                                update_overlay(state);
+                            }
                             CMD_TOGGLE_MEM_BARS => {
                                 state.config.show_mem_bars = !state.config.show_mem_bars;
                                 state.config.save();

@@ -16,6 +16,7 @@ CPU  23%  54°C  65W | RAM 16.4/64G [████  ] | GPU  42%  61°C 148W | VR
   - Per-Monitor V2 DPI aware, capped to fit inside the Windows title bar (~24px logical at 100% scale) with **UI Scaling (100%–200%)**.
   - Positioned at the top-right with preset margins (`152px` default, `184px`, `12px`) or a **Custom Pixel Offset** dialog.
   - Click-through, always-on-top, hidden from Alt+Tab/taskbar, and **auto-hides on mouse hover**.
+  - Optional **Show PC Name** toggle to display the computer name as the first item in the top bar.
 - **Live Power Draw (W)**: Optional CPU package power (PawnIO RAPL), per-GPU power (NVML), and combined system total (`Off`, `Total Power Only`, or `CPU + GPU + Total`).
 - **Multi-GPU & 0–100% RAM/VRAM bars**: Color-coded usage bars and support for monitoring **All GPUs** or any individual GPU.
 - **Live Usage Graph**: Optional combined or **Separate Mini Graphs** over the last 120 samples for CPU, RAM, GPU, VRAM, Network In/Out, and Disk Read/Write, with an independent **Always on Top** toggle.

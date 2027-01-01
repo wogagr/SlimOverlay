@@ -511,7 +511,8 @@ struct DxgiAdapterInfo {
     vendor_id: u32,
     vram_total_gb: Option<f32>,
     dedicated_bytes: usize,
-    has_output: bool,
+    luid_low: u32,
+    luid_high: i32,
     luid_tag: String,
 }
 
@@ -519,8 +520,6 @@ type FnCreateDxgiFactory1 =
     unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> i32;
 type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
 type FnDxgiEnumAdapters1 =
-    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-type FnDxgiEnumOutputs =
     unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
 type FnDxgiGetDesc1 =
     unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
@@ -539,6 +538,28 @@ fn is_virtual_adapter_name(name: &str) -> bool {
         || lower.contains("spacedesk")
         || lower.contains("citrix")
         || lower.contains("mirror")
+}
+
+fn is_integrated_gpu_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("rx ")
+        || lower.contains("arc ")
+        || lower.contains("pro ")
+        || lower.contains("vega")
+        || lower.contains("vii")
+        || lower.contains("geforce")
+        || lower.contains("rtx ")
+        || lower.contains("gtx ")
+        || lower.contains("quadro")
+    {
+        return false;
+    }
+    lower == "amd radeon(tm) graphics"
+        || lower == "amd radeon graphics"
+        || lower == "radeon(tm) graphics"
+        || lower.contains("uhd graphics")
+        || lower.contains("iris(r) xe")
+        || lower == "intel(r) graphics"
 }
 
 fn filter_dxgi_adapters(raw: Vec<DxgiAdapterInfo>) -> Vec<DxgiAdapterInfo> {
@@ -561,8 +582,13 @@ fn filter_dxgi_adapters(raw: Vec<DxgiAdapterInfo>) -> Vec<DxgiAdapterInfo> {
         adapters.retain(|a| a.dedicated_bytes > 0);
     }
 
-    if adapters.iter().any(|a| a.dedicated_bytes >= DISCRETE_MIN_BYTES) {
-        adapters.retain(|a| a.dedicated_bytes >= DISCRETE_MIN_BYTES || a.has_output);
+    let has_discrete = adapters
+        .iter()
+        .any(|a| a.dedicated_bytes >= DISCRETE_MIN_BYTES && !is_integrated_gpu_name(&a.name));
+    if has_discrete {
+        adapters.retain(|a| {
+            a.dedicated_bytes >= DISCRETE_MIN_BYTES && !is_integrated_gpu_name(&a.name)
+        });
     }
 
     // Sort discrete GPUs (larger DedicatedVideoMemory) before integrated GPUs
@@ -572,18 +598,28 @@ fn filter_dxgi_adapters(raw: Vec<DxgiAdapterInfo>) -> Vec<DxgiAdapterInfo> {
 }
 
 fn has_live_gpu_telemetry(g: &GpuSnapshot) -> bool {
-    g.usage_pct.is_some()
-        || g.temp_c.is_some()
-        || g.power_w.is_some()
-        || g.vram_used_gb.is_some_and(|v| v > 0.001)
+    g.usage_pct.is_some() || g.vram_used_gb.is_some_and(|v| v > 0.001)
 }
 
-fn prune_inactive_gpus(gpus: &mut Vec<GpuSnapshot>) {
+fn prune_inactive_gpus(gpus: &mut Vec<GpuSnapshot>, luids: Option<&mut Vec<(u32, i32)>>) {
     if gpus.len() > 1 && gpus.iter().any(has_live_gpu_telemetry) {
-        gpus.retain(has_live_gpu_telemetry);
-        for (i, g) in gpus.iter_mut().enumerate() {
-            g.index = i;
+        if let Some(luid_vec) = luids {
+            let mut keep = Vec::with_capacity(gpus.len());
+            let mut keep_luids = Vec::with_capacity(luid_vec.len());
+            for (g, luid) in gpus.drain(..).zip(luid_vec.drain(..)) {
+                if has_live_gpu_telemetry(&g) {
+                    keep.push(g);
+                    keep_luids.push(luid);
+                }
+            }
+            *gpus = keep;
+            *luid_vec = keep_luids;
+        } else {
+            gpus.retain(has_live_gpu_telemetry);
         }
+    }
+    for (i, g) in gpus.iter_mut().enumerate() {
+        g.index = i;
     }
 }
 
@@ -624,7 +660,6 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
 
             let adapter_vtbl = *(adapter as *const *const *const c_void);
             let adapter_release: FnComRelease = std::mem::transmute(*adapter_vtbl.add(2));
-            let enum_outputs: FnDxgiEnumOutputs = std::mem::transmute(*adapter_vtbl.add(7));
             let get_desc1: FnDxgiGetDesc1 = std::mem::transmute(*adapter_vtbl.add(10));
 
             let mut desc: DxgiAdapterDesc1 = zeroed();
@@ -634,17 +669,6 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
                 let luid_key = (desc.AdapterLuidHigh, desc.AdapterLuidLow);
                 if !seen_luids.contains(&luid_key) {
                     seen_luids.push(luid_key);
-                    let mut output: *mut c_void = null_mut();
-                    let has_output = if enum_outputs(adapter, 0, &mut output) >= 0
-                        && !output.is_null()
-                    {
-                        let out_vtbl = *(output as *const *const *const c_void);
-                        let out_release: FnComRelease = std::mem::transmute(*out_vtbl.add(2));
-                        out_release(output);
-                        true
-                    } else {
-                        false
-                    };
                     let len = desc
                         .Description
                         .iter()
@@ -670,7 +694,8 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
                         vendor_id: desc.VendorId,
                         vram_total_gb,
                         dedicated_bytes: desc.DedicatedVideoMemory,
-                        has_output,
+                        luid_low: desc.AdapterLuidLow,
+                        luid_high: desc.AdapterLuidHigh,
                         luid_tag,
                     });
                 }
@@ -687,19 +712,131 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
 }
 
 // ============================================================================
+// Windows WDDM D3DKMT GPU Temperature Query (KMTQAITYPE_ADAPTERPERFDATA)
+// ============================================================================
+
+const KMTQAITYPE_ADAPTERPERFDATA: u32 = 62;
+
+#[repr(C)]
+struct D3dkmtOpenAdapterFromLuid {
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryAdapterInfo {
+    h_adapter: u32,
+    info_type: u32,
+    private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+}
+
+#[repr(C)]
+struct D3dkmtCloseAdapter {
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtAdapterPerfData {
+    physical_adapter_index: u32,
+    memory_frequency: u64,
+    max_memory_frequency: u64,
+    max_memory_frequency_oc: u64,
+    memory_bandwidth: u64,
+    pcie_bandwidth: u64,
+    fan_rpm: u32,
+    power: u32,
+    temperature: u32, // deci-Celsius (e.g. 502 = 50.2 C)
+    power_state_override: u8,
+}
+
+type FnD3dkmtOpenAdapterFromLuid = unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
+type FnD3dkmtQueryAdapterInfo = unsafe extern "system" fn(*mut D3dkmtQueryAdapterInfo) -> i32;
+type FnD3dkmtCloseAdapter = unsafe extern "system" fn(*const D3dkmtCloseAdapter) -> i32;
+
+fn read_d3dkmt_gpu_temp(luid_low: u32, luid_high: i32) -> Option<f32> {
+    unsafe {
+        let module = load_system_dll("gdi32.dll");
+        if module.is_null() {
+            return None;
+        }
+        let load_fn = |name: &[u8]| -> Option<*const c_void> {
+            let p = GetProcAddress(module, name.as_ptr());
+            if p.is_null() { None } else { Some(p) }
+        };
+        let (open_fn, query_fn, close_fn): (
+            FnD3dkmtOpenAdapterFromLuid,
+            FnD3dkmtQueryAdapterInfo,
+            FnD3dkmtCloseAdapter,
+        ) = match (
+            load_fn(b"D3DKMTOpenAdapterFromLuid\0"),
+            load_fn(b"D3DKMTQueryAdapterInfo\0"),
+            load_fn(b"D3DKMTCloseAdapter\0"),
+        ) {
+            (Some(a), Some(b), Some(c)) => (
+                std::mem::transmute(a),
+                std::mem::transmute(b),
+                std::mem::transmute(c),
+            ),
+            _ => {
+                FreeLibrary(module);
+                return None;
+            }
+        };
+
+        let mut open_args = D3dkmtOpenAdapterFromLuid {
+            adapter_luid_low: luid_low,
+            adapter_luid_high: luid_high,
+            h_adapter: 0,
+        };
+        let mut temp_c = None;
+        if open_fn(&mut open_args) >= 0 && open_args.h_adapter != 0 {
+            let mut perf: D3dkmtAdapterPerfData = zeroed();
+            let mut q = D3dkmtQueryAdapterInfo {
+                h_adapter: open_args.h_adapter,
+                info_type: KMTQAITYPE_ADAPTERPERFDATA,
+                private_driver_data: &mut perf as *mut D3dkmtAdapterPerfData as *mut c_void,
+                private_driver_data_size: size_of::<D3dkmtAdapterPerfData>() as u32,
+            };
+            if query_fn(&mut q) >= 0 && perf.temperature > 0 {
+                let t = perf.temperature as f32 / 10.0;
+                if (5.0..=130.0).contains(&t) {
+                    temp_c = Some(t);
+                }
+            }
+            let close_args = D3dkmtCloseAdapter {
+                h_adapter: open_args.h_adapter,
+            };
+            let _ = close_fn(&close_args);
+        }
+
+        FreeLibrary(module);
+        temp_c
+    }
+}
+
+// ============================================================================
 // AMD ADL2 Backend (atiadlxx.dll) for Live GPU Temp, Board Power & Activity
 // ============================================================================
 
-const AMD_VENDOR_ID: i32 = 0x1002;
+const DXGI_AMD_VENDOR_ID: u32 = 0x1002;
 const ADL_MAX_PATH: usize = 256;
 const ADL_PMLOG_MAX_SENSORS: usize = 256;
 
 const ADL_PMLOG_TEMPERATURE_EDGE: usize = 8;
 const ADL_PMLOG_INFO_ACTIVITY_GFX: usize = 19;
 const ADL_PMLOG_ASIC_POWER: usize = 23;
+const ADL_PMLOG_GFX_POWER: usize = 24;
 const ADL_PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
+const ADL_PMLOG_TEMPERATURE_GFX: usize = 28;
 const ADL_PMLOG_TEMPERATURE_SOC: usize = 29;
 const ADL_PMLOG_BOARD_POWER: usize = 73;
+
+fn is_adl_amd_vendor_id(vendor_id: i32) -> bool {
+    // AMD's atiadlxx.dll historically sets iVendorID = 1002 (decimal), while some builds use 0x1002.
+    vendor_id == 1002 || vendor_id == 0x1002
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -751,6 +888,10 @@ type FnAdl2AdapterMemoryInfoGet =
     unsafe extern "C" fn(*mut c_void, i32, *mut AdlMemoryInfo) -> i32;
 type FnAdl2NewQueryPmLogDataGet =
     unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmLogDataOutput) -> i32;
+type FnAdl2OverdriveNTemperatureGet =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32) -> i32;
+type FnAdl2Overdrive6CurrentPowerGet =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32) -> i32;
 
 unsafe extern "system" fn adl_malloc_cb(size: i32) -> *mut c_void {
     let bytes = size.max(1) as usize;
@@ -765,10 +906,286 @@ struct AdlDevice {
 
 struct AdlReading {
     name: String,
+    is_integrated: bool,
     vram_total_gb: Option<f32>,
+    vram_used_gb: Option<f32>,
     usage_pct: Option<f32>,
     temp_c: Option<f32>,
     power_w: Option<f32>,
+}
+
+const ADLX_GPU_TYPE_INTEGRATED: i32 = 1;
+
+// ============================================================================
+// AMD ADLX Backend (amdadlx64.dll) for RDNA 4 / Modern AMD Temp, Power & Usage
+// Official C vtable indices from GPUOpen-LibrariesAndSDKs/ADLX SDK/Include:
+//   IADLXInterface: 0=Acquire, 1=Release, 2=QueryInterface
+//   IADLXSystem (no IADLXInterface): 1=GetGPUs, 9=GetPerformanceMonitoringServices
+//   IADLXGPUList: 1=Release, 5=Begin, 6=End, 11=At_GPUList
+//   IADLXGPU: 1=Release, 7=Name, 11=TotalVRAM
+//   IADLXPerformanceMonitoringServices: 1=Release, 18=GetCurrentGPUMetrics
+//   IADLXGPUMetrics: 1=Release, 4=GPUUsage, 7=GPUTemperature,
+//                    8=GPUHotspotTemperature, 9=GPUPower, 10=GPUTotalBoardPower, 12=GPUVRAM
+// ============================================================================
+
+type FnAdlxQueryFullVersion = unsafe extern "system" fn(*mut u64) -> i32;
+type FnAdlxInitialize = unsafe extern "system" fn(u64, *mut *mut c_void) -> i32;
+type FnAdlxTerminate = unsafe extern "system" fn() -> i32;
+type FnAdlxRelease = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnAdlxGetObj = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type FnAdlxListIndex = unsafe extern "system" fn(*mut c_void) -> u32;
+type FnAdlxListAt = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+type FnAdlxGpuType = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+type FnAdlxGpuName = unsafe extern "system" fn(*mut c_void, *mut *const u8) -> i32;
+type FnAdlxGpuTotalVram = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+type FnAdlxGetCurrentGpuMetrics =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+type FnAdlxMetricF64 = unsafe extern "system" fn(*mut c_void, *mut f64) -> i32;
+type FnAdlxMetricI32 = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+
+unsafe fn adlx_release(iface: *mut c_void) {
+    if iface.is_null() {
+        return;
+    }
+    let vtbl = *(iface as *const *const *const c_void);
+    let rel: FnAdlxRelease = std::mem::transmute(*vtbl.add(1));
+    let _ = rel(iface);
+}
+
+unsafe fn read_cstr_ptr(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 256 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len))
+        .trim()
+        .to_string()
+}
+
+struct AdlxDevice {
+    gpu: *mut c_void,
+    name: String,
+    is_integrated: bool,
+    vram_total_gb: Option<f32>,
+}
+
+struct AdlxBackend {
+    module: HMODULE,
+    perf_services: *mut c_void,
+    devices: Vec<AdlxDevice>,
+    terminate: FnAdlxTerminate,
+}
+
+impl AdlxBackend {
+    unsafe fn try_init() -> Option<Self> {
+        let module = load_system_dll("amdadlx64.dll");
+        if module.is_null() {
+            return None;
+        }
+
+        let load_fn = |name: &[u8]| -> Option<*const c_void> {
+            let p = GetProcAddress(module, name.as_ptr());
+            if p.is_null() { None } else { Some(p) }
+        };
+
+        let (query_ver, init_fn, terminate): (
+            FnAdlxQueryFullVersion,
+            FnAdlxInitialize,
+            FnAdlxTerminate,
+        ) = match (
+            load_fn(b"ADLXQueryFullVersion\0"),
+            load_fn(b"ADLXInitialize\0"),
+            load_fn(b"ADLXTerminate\0"),
+        ) {
+            (Some(a), Some(b), Some(c)) => (
+                std::mem::transmute(a),
+                std::mem::transmute(b),
+                std::mem::transmute(c),
+            ),
+            _ => {
+                FreeLibrary(module);
+                return None;
+            }
+        };
+        let init_compat: Option<FnAdlxInitialize> =
+            load_fn(b"ADLXInitializeWithIncompatibleDriver\0").map(|p| std::mem::transmute(p));
+
+        let mut version: u64 = 0;
+        if query_ver(&mut version) != 0 {
+            FreeLibrary(module);
+            return None;
+        }
+
+        let mut system: *mut c_void = null_mut();
+        let mut res = init_fn(version, &mut system);
+        if (res != 0 || system.is_null()) && init_compat.is_some() {
+            res = init_compat.unwrap()(version, &mut system);
+        }
+        if res != 0 || system.is_null() {
+            FreeLibrary(module);
+            return None;
+        }
+
+        let sys_vtbl = *(system as *const *const *const c_void);
+        let get_gpus: FnAdlxGetObj = std::mem::transmute(*sys_vtbl.add(1));
+        let get_perf: FnAdlxGetObj = std::mem::transmute(*sys_vtbl.add(9));
+
+        let mut perf_services: *mut c_void = null_mut();
+        if get_perf(system, &mut perf_services) != 0 || perf_services.is_null() {
+            let _ = terminate();
+            FreeLibrary(module);
+            return None;
+        }
+
+        let mut gpu_list: *mut c_void = null_mut();
+        if get_gpus(system, &mut gpu_list) != 0 || gpu_list.is_null() {
+            adlx_release(perf_services);
+            let _ = terminate();
+            FreeLibrary(module);
+            return None;
+        }
+
+        let list_vtbl = *(gpu_list as *const *const *const c_void);
+        let list_begin: FnAdlxListIndex = std::mem::transmute(*list_vtbl.add(5));
+        let list_end: FnAdlxListIndex = std::mem::transmute(*list_vtbl.add(6));
+        let list_at: FnAdlxListAt = std::mem::transmute(*list_vtbl.add(11));
+
+        let start = list_begin(gpu_list);
+        let end = list_end(gpu_list).min(start.saturating_add(16));
+        let mut devices = Vec::new();
+        for idx in start..end {
+            let mut gpu: *mut c_void = null_mut();
+            if list_at(gpu_list, idx, &mut gpu) != 0 || gpu.is_null() {
+                continue;
+            }
+            let gpu_vtbl = *(gpu as *const *const *const c_void);
+            let get_type: FnAdlxGpuType = std::mem::transmute(*gpu_vtbl.add(5));
+            let get_name: FnAdlxGpuName = std::mem::transmute(*gpu_vtbl.add(7));
+            let get_vram: FnAdlxGpuTotalVram = std::mem::transmute(*gpu_vtbl.add(11));
+
+            let mut gpu_type: i32 = 0;
+            let is_integrated =
+                get_type(gpu, &mut gpu_type) == 0 && gpu_type == ADLX_GPU_TYPE_INTEGRATED;
+            let mut name_ptr: *const u8 = null();
+            let name = if get_name(gpu, &mut name_ptr) == 0 {
+                read_cstr_ptr(name_ptr)
+            } else {
+                String::new()
+            };
+            let mut vram_mb: u32 = 0;
+            let vram_total_gb = if get_vram(gpu, &mut vram_mb) == 0 && vram_mb > 0 {
+                Some(vram_mb as f32 / 1024.0)
+            } else {
+                None
+            };
+
+            devices.push(AdlxDevice {
+                gpu,
+                name,
+                is_integrated,
+                vram_total_gb,
+            });
+        }
+        adlx_release(gpu_list);
+
+        if devices.is_empty() {
+            adlx_release(perf_services);
+            let _ = terminate();
+            FreeLibrary(module);
+            return None;
+        }
+
+        Some(Self {
+            module,
+            perf_services,
+            devices,
+            terminate,
+        })
+    }
+
+    fn read_all(&self) -> Vec<AdlReading> {
+        let mut out = Vec::with_capacity(self.devices.len());
+        unsafe {
+            let perf_vtbl = *(self.perf_services as *const *const *const c_void);
+            let get_cur: FnAdlxGetCurrentGpuMetrics = std::mem::transmute(*perf_vtbl.add(18));
+
+            for dev in &self.devices {
+                let mut metrics: *mut c_void = null_mut();
+                let mut usage_pct = None;
+                let mut temp_c = None;
+                let mut power_w = None;
+                let mut vram_used_gb = None;
+
+                if get_cur(self.perf_services, dev.gpu, &mut metrics) == 0 && !metrics.is_null() {
+                    let m_vtbl = *(metrics as *const *const *const c_void);
+                    let m_usage: FnAdlxMetricF64 = std::mem::transmute(*m_vtbl.add(4));
+                    let m_temp: FnAdlxMetricF64 = std::mem::transmute(*m_vtbl.add(7));
+                    let m_hotspot: FnAdlxMetricF64 = std::mem::transmute(*m_vtbl.add(8));
+                    let m_power: FnAdlxMetricF64 = std::mem::transmute(*m_vtbl.add(9));
+                    let m_tbp: FnAdlxMetricF64 = std::mem::transmute(*m_vtbl.add(10));
+                    let m_vram: FnAdlxMetricI32 = std::mem::transmute(*m_vtbl.add(12));
+
+                    let mut v = 0.0f64;
+                    if m_usage(metrics, &mut v) == 0 && v.is_finite() && (0.0..=100.0).contains(&v)
+                    {
+                        usage_pct = Some(v as f32);
+                    }
+
+                    for f in [m_temp, m_hotspot] {
+                        let mut t = 0.0f64;
+                        if f(metrics, &mut t) == 0 && t.is_finite() && (5.0..=130.0).contains(&t) {
+                            temp_c = Some(t as f32);
+                            break;
+                        }
+                    }
+
+                    // Prefer Total Board Power (slot 10), fallback to GPUPower (slot 9)
+                    for f in [m_tbp, m_power] {
+                        let mut w = 0.0f64;
+                        if f(metrics, &mut w) == 0 && w.is_finite() && (0.0..=1000.0).contains(&w) {
+                            power_w = Some(w as f32);
+                            break;
+                        }
+                    }
+
+                    let mut vram_mb: i32 = 0;
+                    if m_vram(metrics, &mut vram_mb) == 0 && vram_mb >= 0 {
+                        vram_used_gb = Some(vram_mb as f32 / 1024.0);
+                    }
+
+                    adlx_release(metrics);
+                }
+
+                out.push(AdlReading {
+                    name: dev.name.clone(),
+                    is_integrated: dev.is_integrated,
+                    vram_total_gb: dev.vram_total_gb,
+                    vram_used_gb,
+                    usage_pct,
+                    temp_c,
+                    power_w,
+                });
+            }
+        }
+        out
+    }
+}
+
+impl Drop for AdlxBackend {
+    fn drop(&mut self) {
+        unsafe {
+            for dev in &self.devices {
+                adlx_release(dev.gpu);
+            }
+            self.devices.clear();
+            adlx_release(self.perf_services);
+            let _ = (self.terminate)();
+            FreeLibrary(self.module);
+        }
+    }
 }
 
 struct AdlBackend {
@@ -777,6 +1194,8 @@ struct AdlBackend {
     devices: Vec<AdlDevice>,
     destroy: FnAdl2MainControlDestroy,
     query_pmlog: FnAdl2NewQueryPmLogDataGet,
+    odn_temp: Option<FnAdl2OverdriveNTemperatureGet>,
+    od6_power: Option<FnAdl2Overdrive6CurrentPowerGet>,
 }
 
 impl AdlBackend {
@@ -819,6 +1238,10 @@ impl AdlBackend {
 
         let get_mem_info: Option<FnAdl2AdapterMemoryInfoGet> =
             load_fn(b"ADL2_Adapter_MemoryInfo_Get\0").map(|p| std::mem::transmute(p));
+        let odn_temp: Option<FnAdl2OverdriveNTemperatureGet> =
+            load_fn(b"ADL2_OverdriveN_Temperature_Get\0").map(|p| std::mem::transmute(p));
+        let od6_power: Option<FnAdl2Overdrive6CurrentPowerGet> =
+            load_fn(b"ADL2_Overdrive6_CurrentPower_Get\0").map(|p| std::mem::transmute(p));
 
         let mut context: *mut c_void = null_mut();
         if create(adl_malloc_cb, 1, &mut context) != 0 || context.is_null() {
@@ -845,32 +1268,38 @@ impl AdlBackend {
         let gb = 1024.0 * 1024.0 * 1024.0;
         let mut devices = Vec::new();
         let mut seen_bdf: Vec<(i32, i32, i32)> = Vec::new();
-        for info in &infos {
-            if info.i_vendor_id != AMD_VENDOR_ID {
-                continue;
-            }
-            if info.i_present == 0 && info.i_exist == 0 {
-                continue;
-            }
-            let bdf = (info.i_bus_number, info.i_device_number, info.i_function_number);
-            if seen_bdf.contains(&bdf) {
-                continue;
-            }
-            seen_bdf.push(bdf);
-            let name = cstr_from_bytes(&info.str_adapter_name).trim().to_string();
-            let vram_total_gb = get_mem_info.and_then(|gm| {
-                let mut mem: AdlMemoryInfo = zeroed();
-                if gm(context, info.i_adapter_index, &mut mem) == 0 && mem.i_memory_size > 0 {
-                    Some((mem.i_memory_size as f64 / gb) as f32)
-                } else {
-                    None
+        // Prefer active (i_present != 0) adapter indices before falling back to i_exist != 0
+        for pass in 0..2 {
+            for info in &infos {
+                if !is_adl_amd_vendor_id(info.i_vendor_id) {
+                    continue;
                 }
-            });
-            devices.push(AdlDevice {
-                adapter_index: info.i_adapter_index,
-                name,
-                vram_total_gb,
-            });
+                if pass == 0 && info.i_present == 0 {
+                    continue;
+                }
+                if pass == 1 && info.i_exist == 0 {
+                    continue;
+                }
+                let bdf = (info.i_bus_number, info.i_device_number, info.i_function_number);
+                if seen_bdf.contains(&bdf) {
+                    continue;
+                }
+                seen_bdf.push(bdf);
+                let name = cstr_from_bytes(&info.str_adapter_name).trim().to_string();
+                let vram_total_gb = get_mem_info.and_then(|gm| {
+                    let mut mem: AdlMemoryInfo = zeroed();
+                    if gm(context, info.i_adapter_index, &mut mem) == 0 && mem.i_memory_size > 0 {
+                        Some((mem.i_memory_size as f64 / gb) as f32)
+                    } else {
+                        None
+                    }
+                });
+                devices.push(AdlDevice {
+                    adapter_index: info.i_adapter_index,
+                    name,
+                    vram_total_gb,
+                });
+            }
         }
 
         if devices.is_empty() {
@@ -885,6 +1314,8 @@ impl AdlBackend {
             devices,
             destroy,
             query_pmlog,
+            odn_temp,
+            od6_power,
         })
     }
 
@@ -902,6 +1333,7 @@ impl AdlBackend {
                     for idx in [
                         ADL_PMLOG_TEMPERATURE_EDGE,
                         ADL_PMLOG_TEMPERATURE_HOTSPOT,
+                        ADL_PMLOG_TEMPERATURE_GFX,
                         ADL_PMLOG_TEMPERATURE_SOC,
                     ] {
                         let s = data.sensors[idx];
@@ -911,7 +1343,11 @@ impl AdlBackend {
                         }
                     }
 
-                    for idx in [ADL_PMLOG_BOARD_POWER, ADL_PMLOG_ASIC_POWER] {
+                    for idx in [
+                        ADL_PMLOG_BOARD_POWER,
+                        ADL_PMLOG_ASIC_POWER,
+                        ADL_PMLOG_GFX_POWER,
+                    ] {
                         let s = data.sensors[idx];
                         if s.supported != 0 && (0..=1000).contains(&s.value) {
                             power_w = Some(s.value as f32);
@@ -925,9 +1361,44 @@ impl AdlBackend {
                     }
                 }
 
+                // Fallback to OverdriveN temperature (millidegrees C) if PMLog omitted temp
+                if temp_c.is_none() {
+                    if let Some(odn) = self.odn_temp {
+                        for sensor_type in [1, 2] {
+                            let mut millideg: i32 = 0;
+                            if odn(self.context, dev.adapter_index, sensor_type, &mut millideg) == 0
+                            {
+                                let t = millideg as f32 / 1000.0;
+                                if (5.0..=130.0).contains(&t) {
+                                    temp_c = Some(t);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback to Overdrive6 current power (1/256 W) if PMLog omitted power
+                if power_w.is_none() {
+                    if let Some(od6) = self.od6_power {
+                        for power_type in [0, 1] {
+                            let mut raw: i32 = 0;
+                            if od6(self.context, dev.adapter_index, power_type, &mut raw) == 0 {
+                                let w = raw as f32 / 256.0;
+                                if (0.0..=1000.0).contains(&w) {
+                                    power_w = Some(w);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 out.push(AdlReading {
                     name: dev.name.clone(),
+                    is_integrated: is_integrated_gpu_name(&dev.name),
                     vram_total_gb: dev.vram_total_gb,
+                    vram_used_gb: None,
                     usage_pct,
                     temp_c,
                     power_w,
@@ -1902,6 +2373,7 @@ pub struct TelemetryCollector {
     prev_user: u64,
     nvml: Option<NvmlBackend>,
     dxgi_adapters: Vec<DxgiAdapterInfo>,
+    adlx: Option<AdlxBackend>,
     adl: Option<AdlBackend>,
     pdh: Option<PdhBackend>,
     pawnio: Option<PawnIoCpuTemp>,
@@ -1927,10 +2399,17 @@ impl TelemetryCollector {
         }
 
         let nvml = unsafe { NvmlBackend::try_init() };
-        let (dxgi_adapters, adl) = if nvml.is_none() {
-            (enumerate_dxgi_adapters(), unsafe { AdlBackend::try_init() })
+        let (dxgi_adapters, adlx, adl) = if nvml.is_none() {
+            let adapters = enumerate_dxgi_adapters();
+            let adlx = unsafe { AdlxBackend::try_init() };
+            let adl = if adlx.is_none() {
+                unsafe { AdlBackend::try_init() }
+            } else {
+                None
+            };
+            (adapters, adlx, adl)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, None)
         };
         let (pawnio, pawnio_needs_admin) = match PawnIoCpuTemp::try_init() {
             Ok(p) => (Some(p), false),
@@ -1953,6 +2432,7 @@ impl TelemetryCollector {
             prev_user: filetime_to_u64(user),
             nvml,
             dxgi_adapters,
+            adlx,
             adl,
             pdh,
             pawnio,
@@ -2033,11 +2513,24 @@ impl TelemetryCollector {
                     .collect()
             };
 
-            let mut used_adl = false;
-            if let Some(adl) = self.adl.as_ref() {
-                let readings = adl.read_all();
+            let (amd_readings, amd_src): (Vec<AdlReading>, &'static str) =
+                if let Some(adlx) = self.adlx.as_ref() {
+                    (adlx.read_all(), "ADLX+DXGI")
+                } else if let Some(adl) = self.adl.as_ref() {
+                    (adl.read_all(), "ADL+DXGI")
+                } else {
+                    (Vec::new(), "DXGI+PDH")
+                };
+
+            let mut integrated_flags: Vec<bool> = gpus
+                .iter()
+                .map(|g| is_integrated_gpu_name(&g.name))
+                .collect();
+
+            let mut used_amd = false;
+            if !amd_readings.is_empty() {
                 let mut matched = vec![false; gpus.len()];
-                for r in &readings {
+                for r in &amd_readings {
                     let r_norm = r.name.to_ascii_lowercase();
                     // First try name match among AMD DXGI adapters
                     let target_idx = gpus
@@ -2048,7 +2541,7 @@ impl TelemetryCollector {
                                 && self
                                     .dxgi_adapters
                                     .get(*i)
-                                    .is_some_and(|a| a.vendor_id == AMD_VENDOR_ID as u32)
+                                    .is_some_and(|a| a.vendor_id == DXGI_AMD_VENDOR_ID)
                                 && !r_norm.is_empty()
                                 && (g.name.to_ascii_lowercase().contains(&r_norm)
                                     || r_norm.contains(&g.name.to_ascii_lowercase()))
@@ -2063,29 +2556,69 @@ impl TelemetryCollector {
                                         && self
                                             .dxgi_adapters
                                             .get(*i)
-                                            .is_some_and(|a| a.vendor_id == AMD_VENDOR_ID as u32)
+                                            .is_some_and(|a| a.vendor_id == DXGI_AMD_VENDOR_ID)
                                 })
                                 .map(|(i, _)| i)
                         });
                     if let Some(i) = target_idx {
                         matched[i] = true;
+                        if r.is_integrated {
+                            integrated_flags[i] = true;
+                        }
                         if gpus[i].vram_total_gb.is_none() && r.vram_total_gb.is_some() {
                             gpus[i].vram_total_gb = r.vram_total_gb;
-                            used_adl = true;
+                            used_amd = true;
+                        }
+                        if gpus[i].vram_used_gb.is_none() && r.vram_used_gb.is_some() {
+                            gpus[i].vram_used_gb = r.vram_used_gb;
+                            used_amd = true;
                         }
                         if r.temp_c.is_some() {
                             gpus[i].temp_c = r.temp_c;
-                            used_adl = true;
+                            used_amd = true;
                         }
                         if r.power_w.is_some() {
                             gpus[i].power_w = r.power_w;
-                            used_adl = true;
+                            used_amd = true;
                         }
                         if gpus[i].usage_pct.is_none() && r.usage_pct.is_some() {
                             gpus[i].usage_pct = r.usage_pct;
-                            used_adl = true;
+                            used_amd = true;
                         }
                     }
+                }
+            }
+
+            // Drop integrated GPUs when at least one discrete GPU is present
+            let mut gpu_luids: Vec<(u32, i32)> = self
+                .dxgi_adapters
+                .iter()
+                .map(|a| (a.luid_low, a.luid_high))
+                .collect();
+            if gpus.len() > 1 && integrated_flags.iter().any(|&ig| !ig) {
+                let mut keep = Vec::with_capacity(gpus.len());
+                let mut keep_luids = Vec::with_capacity(gpu_luids.len());
+                for ((g, luid), is_ig) in gpus
+                    .into_iter()
+                    .zip(gpu_luids.into_iter())
+                    .zip(integrated_flags.into_iter())
+                {
+                    if !is_ig {
+                        keep.push(g);
+                        keep_luids.push(luid);
+                    }
+                }
+                gpus = keep;
+                gpu_luids = keep_luids;
+            }
+
+            // Prune phantom secondary GPUs lacking live workload BEFORE D3DKMT temp fallback
+            prune_inactive_gpus(&mut gpus, Some(&mut gpu_luids));
+
+            // Native Windows WDDM D3DKMT temperature fallback for active GPUs still missing temp_c
+            for (g, (luid_low, luid_high)) in gpus.iter_mut().zip(gpu_luids.into_iter()) {
+                if g.temp_c.is_none() {
+                    g.temp_c = read_d3dkmt_gpu_temp(luid_low, luid_high);
                 }
             }
 
@@ -2111,8 +2644,6 @@ impl TelemetryCollector {
                 }
             }
 
-            prune_inactive_gpus(&mut gpus);
-
             if let Some(first) = gpus.first() {
                 snap.gpu_usage_pct = first.usage_pct;
                 snap.vram_used_gb = first.vram_used_gb;
@@ -2121,20 +2652,32 @@ impl TelemetryCollector {
                 snap.gpu_power_w = first.power_w;
             }
             snap.gpus = gpus;
-            snap.gpu_source = if used_adl { "ADL+DXGI" } else { "DXGI+PDH" };
+            snap.gpu_source = if used_amd { amd_src } else { "DXGI+PDH" };
         } else if let Some(pdh) = self.pdh.as_ref() {
-            let (mut gpu_pct, vram_used) = pdh.read_gpu_fallback();
-            let adl_first = self.adl.as_ref().and_then(|a| a.read_all().into_iter().next());
-            let (name, vram_total, temp_c, power_w, source) = if let Some(r) = adl_first {
+            let (mut gpu_pct, mut vram_used) = pdh.read_gpu_fallback();
+            let amd_first = self
+                .adlx
+                .as_ref()
+                .and_then(|a| a.read_all().into_iter().next())
+                .or_else(|| self.adl.as_ref().and_then(|a| a.read_all().into_iter().next()));
+            let (name, vram_total, temp_c, power_w, source) = if let Some(r) = amd_first {
                 if gpu_pct.is_none() {
                     gpu_pct = r.usage_pct;
+                }
+                if vram_used.is_none() {
+                    vram_used = r.vram_used_gb;
                 }
                 let n = if r.name.is_empty() {
                     "GPU 0".to_string()
                 } else {
                     r.name
                 };
-                (n, r.vram_total_gb, r.temp_c, r.power_w, "ADL+PDH")
+                let src = if self.adlx.is_some() {
+                    "ADLX+PDH"
+                } else {
+                    "ADL+PDH"
+                };
+                (n, r.vram_total_gb, r.temp_c, r.power_w, src)
             } else {
                 ("GPU 0".to_string(), None, None, None, "PDH")
             };
@@ -2267,6 +2810,11 @@ mod tests {
         assert_eq!(size_of::<DxgiAdapterDesc1>(), 312);
         assert_eq!(size_of::<AdlAdapterInfo>(), 1572);
         assert_eq!(size_of::<AdlMemoryInfo>(), 272);
+        assert_eq!(size_of::<D3dkmtAdapterPerfData>(), 64);
+
+        assert!(is_adl_amd_vendor_id(1002));
+        assert!(is_adl_amd_vendor_id(0x1002));
+        assert!(!is_adl_amd_vendor_id(0x10DE));
 
         let adapters = enumerate_dxgi_adapters();
         assert!(!adapters.is_empty(), "DXGI should detect at least 1 hardware GPU");
@@ -2274,6 +2822,10 @@ mod tests {
         assert!(!first.name.is_empty());
         assert!(first.luid_tag.starts_with("luid_0x"));
         assert!(first.vram_total_gb.unwrap_or(0.0) > 0.0);
+
+        if let Some(t) = read_d3dkmt_gpu_temp(first.luid_low, first.luid_high) {
+            assert!((5.0..=130.0).contains(&t));
+        }
     }
 
     #[test]
@@ -2314,7 +2866,7 @@ mod tests {
         let gb: usize = 1024 * 1024 * 1024;
         let mb: usize = 1024 * 1024;
 
-        let mk = |name: &str, vendor_id: u32, bytes: usize, has_output: bool| DxgiAdapterInfo {
+        let mk = |name: &str, vendor_id: u32, bytes: usize| DxgiAdapterInfo {
             name: name.to_string(),
             vendor_id,
             vram_total_gb: if bytes > 0 {
@@ -2323,31 +2875,32 @@ mod tests {
                 None
             },
             dedicated_bytes: bytes,
-            has_output,
+            luid_low: 1,
+            luid_high: 0,
             luid_tag: "luid_0x00000000_0x00000001".to_string(),
         };
 
-        // RX 9070 + headless Ryzen iGPU + Microsoft Basic + Virtual Display -> only RX 9070
+        // RX 9070 + Ryzen iGPU (even with 2 GB UMA) + Microsoft Basic + Virtual -> only RX 9070
         let filtered = filter_dxgi_adapters(vec![
-            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb, true),
-            mk("AMD Radeon(TM) Graphics", 0x1002, 512 * mb, false),
-            mk("Microsoft Basic Render Driver", 0x1414, 0, false),
-            mk("Parsec Virtual Display Adapter", 0x0000, 0, true),
+            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb),
+            mk("AMD Radeon(TM) Graphics", 0x1002, 2 * gb),
+            mk("Microsoft Basic Render Driver", 0x1414, 0),
+            mk("Parsec Virtual Display Adapter", 0x0000, 0),
         ]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "AMD Radeon RX 9070 XT");
 
         // Dual discrete GPUs (including headless compute GPU) -> both kept
         let dual = filter_dxgi_adapters(vec![
-            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb, true),
-            mk("NVIDIA GeForce RTX 4060", 0x10DE, 8 * gb, false),
+            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb),
+            mk("NVIDIA GeForce RTX 4060", 0x10DE, 8 * gb),
         ]);
         assert_eq!(dual.len(), 2);
 
         // iGPU-only system -> keeps the iGPU
         let igpu_only = filter_dxgi_adapters(vec![
-            mk("AMD Radeon(TM) Graphics", 0x1002, 512 * mb, true),
-            mk("Microsoft Basic Render Driver", 0x1414, 0, false),
+            mk("AMD Radeon(TM) Graphics", 0x1002, 512 * mb),
+            mk("Microsoft Basic Render Driver", 0x1414, 0),
         ]);
         assert_eq!(igpu_only.len(), 1);
         assert_eq!(igpu_only[0].name, "AMD Radeon(TM) Graphics");
@@ -2375,11 +2928,12 @@ mod tests {
             name: "Idle Ghost".to_string(),
             vram_used_gb: Some(0.0),
             vram_total_gb: Some(0.5),
+            temp_c: Some(42.0),
             ..Default::default()
         };
 
         let mut gpus = vec![real_amd.clone(), phantom_none.clone(), phantom_zero];
-        prune_inactive_gpus(&mut gpus);
+        prune_inactive_gpus(&mut gpus, None);
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[0].name, "AMD Radeon RX 9070 XT");
@@ -2395,7 +2949,7 @@ mod tests {
             power_w: None,
         };
         let mut dual = vec![real_amd, phantom_none, real_second];
-        prune_inactive_gpus(&mut dual);
+        prune_inactive_gpus(&mut dual, None);
         assert_eq!(dual.len(), 2);
         assert_eq!(dual[0].index, 0);
         assert_eq!(dual[1].index, 1);
@@ -2403,7 +2957,7 @@ mod tests {
 
         // Single GPU with no values is never removed
         let mut single = vec![GpuSnapshot::default()];
-        prune_inactive_gpus(&mut single);
+        prune_inactive_gpus(&mut single, None);
         assert_eq!(single.len(), 1);
     }
 }
