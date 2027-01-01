@@ -480,6 +480,7 @@ impl Drop for NvmlBackend {
 // DXGI Hardware Adapter Enumeration (VRAM Total, Name, LUID for PDH matching)
 // ============================================================================
 
+const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 const IID_IDXGIFACTORY1: GUID = GUID {
     data1: 0x770a_ae78,
@@ -510,6 +511,7 @@ struct DxgiAdapterInfo {
     vendor_id: u32,
     vram_total_gb: Option<f32>,
     dedicated_bytes: usize,
+    has_output: bool,
     luid_tag: String,
 }
 
@@ -518,8 +520,56 @@ type FnCreateDxgiFactory1 =
 type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
 type FnDxgiEnumAdapters1 =
     unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+type FnDxgiEnumOutputs =
+    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
 type FnDxgiGetDesc1 =
     unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+
+fn is_known_gpu_vendor(vendor_id: u32) -> bool {
+    matches!(vendor_id, 0x1002 | 0x10DE | 0x8086 | 0x5143 | 0x4D4F)
+}
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("microsoft basic")
+        || lower.contains("virtual")
+        || lower.contains("remote")
+        || lower.contains("parsec")
+        || lower.contains("indirect")
+        || lower.contains("spacedesk")
+        || lower.contains("citrix")
+        || lower.contains("mirror")
+}
+
+fn filter_dxgi_adapters(raw: Vec<DxgiAdapterInfo>) -> Vec<DxgiAdapterInfo> {
+    const DISCRETE_MIN_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+    let mut adapters: Vec<DxgiAdapterInfo> = raw
+        .iter()
+        .filter(|a| is_known_gpu_vendor(a.vendor_id) && !is_virtual_adapter_name(&a.name))
+        .cloned()
+        .collect();
+
+    if adapters.is_empty() {
+        adapters = raw
+            .into_iter()
+            .filter(|a| !is_virtual_adapter_name(&a.name))
+            .collect();
+    }
+
+    if adapters.iter().any(|a| a.dedicated_bytes > 0) {
+        adapters.retain(|a| a.dedicated_bytes > 0);
+    }
+
+    if adapters.iter().any(|a| a.dedicated_bytes >= DISCRETE_MIN_BYTES) {
+        adapters.retain(|a| a.dedicated_bytes >= DISCRETE_MIN_BYTES || a.has_output);
+    }
+
+    // Sort discrete GPUs (larger DedicatedVideoMemory) before integrated GPUs
+    adapters.sort_by(|a, b| b.dedicated_bytes.cmp(&a.dedicated_bytes));
+    adapters.truncate(8);
+    adapters
+}
 
 fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
     let mut adapters = Vec::new();
@@ -558,14 +608,27 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
 
             let adapter_vtbl = *(adapter as *const *const *const c_void);
             let adapter_release: FnComRelease = std::mem::transmute(*adapter_vtbl.add(2));
+            let enum_outputs: FnDxgiEnumOutputs = std::mem::transmute(*adapter_vtbl.add(7));
             let get_desc1: FnDxgiGetDesc1 = std::mem::transmute(*adapter_vtbl.add(10));
 
             let mut desc: DxgiAdapterDesc1 = zeroed();
-            if get_desc1(adapter, &mut desc) >= 0 && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0
+            if get_desc1(adapter, &mut desc) >= 0
+                && (desc.Flags & (DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE)) == 0
             {
                 let luid_key = (desc.AdapterLuidHigh, desc.AdapterLuidLow);
                 if !seen_luids.contains(&luid_key) {
                     seen_luids.push(luid_key);
+                    let mut output: *mut c_void = null_mut();
+                    let has_output = if enum_outputs(adapter, 0, &mut output) >= 0
+                        && !output.is_null()
+                    {
+                        let out_vtbl = *(output as *const *const *const c_void);
+                        let out_release: FnComRelease = std::mem::transmute(*out_vtbl.add(2));
+                        out_release(output);
+                        true
+                    } else {
+                        false
+                    };
                     let len = desc
                         .Description
                         .iter()
@@ -591,6 +654,7 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
                         vendor_id: desc.VendorId,
                         vram_total_gb,
                         dedicated_bytes: desc.DedicatedVideoMemory,
+                        has_output,
                         luid_tag,
                     });
                 }
@@ -603,10 +667,7 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
         FreeLibrary(module);
     }
 
-    // Sort discrete GPUs (larger DedicatedVideoMemory) before integrated GPUs
-    adapters.sort_by(|a, b| b.dedicated_bytes.cmp(&a.dedicated_bytes));
-    adapters.truncate(8);
-    adapters
+    filter_dxgi_adapters(adapters)
 }
 
 // ============================================================================
@@ -2228,5 +2289,49 @@ mod tests {
             extract_gpu_metrics_for_luid(&util_items, &vram_items, "luid_0x00000000_0x00009999");
         assert_eq!(u1, Some(5.0));
         assert!((v1.unwrap() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn dxgi_filter_drops_virtual_and_headless_igpu_adapters() {
+        let gb: usize = 1024 * 1024 * 1024;
+        let mb: usize = 1024 * 1024;
+
+        let mk = |name: &str, vendor_id: u32, bytes: usize, has_output: bool| DxgiAdapterInfo {
+            name: name.to_string(),
+            vendor_id,
+            vram_total_gb: if bytes > 0 {
+                Some((bytes as f64 / gb as f64) as f32)
+            } else {
+                None
+            },
+            dedicated_bytes: bytes,
+            has_output,
+            luid_tag: "luid_0x00000000_0x00000001".to_string(),
+        };
+
+        // RX 9070 + headless Ryzen iGPU + Microsoft Basic + Virtual Display -> only RX 9070
+        let filtered = filter_dxgi_adapters(vec![
+            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb, true),
+            mk("AMD Radeon(TM) Graphics", 0x1002, 512 * mb, false),
+            mk("Microsoft Basic Render Driver", 0x1414, 0, false),
+            mk("Parsec Virtual Display Adapter", 0x0000, 0, true),
+        ]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "AMD Radeon RX 9070 XT");
+
+        // Dual discrete GPUs (including headless compute GPU) -> both kept
+        let dual = filter_dxgi_adapters(vec![
+            mk("AMD Radeon RX 9070 XT", 0x1002, 16 * gb, true),
+            mk("NVIDIA GeForce RTX 4060", 0x10DE, 8 * gb, false),
+        ]);
+        assert_eq!(dual.len(), 2);
+
+        // iGPU-only system -> keeps the iGPU
+        let igpu_only = filter_dxgi_adapters(vec![
+            mk("AMD Radeon(TM) Graphics", 0x1002, 512 * mb, true),
+            mk("Microsoft Basic Render Driver", 0x1414, 0, false),
+        ]);
+        assert_eq!(igpu_only.len(), 1);
+        assert_eq!(igpu_only[0].name, "AMD Radeon(TM) Graphics");
     }
 }
